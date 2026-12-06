@@ -21,10 +21,12 @@ SettingsScreen {
 }
 
 #settings-form {
-    width: 1fr;
-    max-width: 72;
+    /* Use the available desktop width instead of constraining settings to a
+       narrow column, while still keeping it readable on ultrawide terminals. */
+    width: 92%;
+    max-width: 120;
     height: 1fr;
-    padding: 1 2;
+    padding: 1 3;
     overflow-y: auto;
 }
 

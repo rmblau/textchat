@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import re
 import sys
@@ -20,6 +21,8 @@ from textchat.screens.quit import QuitScreen
 from textchat.screens.settings import SettingsScreen
 from textchat.screens.whois import WhoisScreen
 from textchat.utils.channels import load_channels
+from textchat.utils.clipboard import copy_to_system_clipboard
+from textchat.utils.clipboard import read_from_system_clipboard
 from textchat.utils.nickcomplete import NickCompletion
 from textchat.widgets.channeltree import ChannelTree
 from textchat.widgets.chatmessage import ChatMessage
@@ -28,6 +31,7 @@ from textchat.widgets.usertree import UserTree
 from textual import on
 from textual import work
 from textual.app import App
+from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.widgets import Label
 from textual.widgets import Static
@@ -45,6 +49,112 @@ class TextChat(App):
     URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
     MESSAGE_PREFIX_PATTERN = re.compile(
         r"^(?P<time>\d{1,2}:\d{2}) <(?P<nickname>[^>]+)> "
+    )
+    IRC_COLOR_PATTERN = re.compile(
+        r"(?P<foreground>\d{1,2})(?:,(?P<background>\d{1,2}))?"
+    )
+    IRC_COLORS = (
+        "#ffffff",  # white
+        "#000000",  # black
+        "#00007f",  # blue
+        "#009300",  # green
+        "#ff0000",  # red
+        "#7f0000",  # brown
+        "#9c009c",  # purple
+        "#fc7f00",  # orange
+        "#ffff00",  # yellow
+        "#00fc00",  # light green
+        "#009393",  # cyan
+        "#00ffff",  # light cyan
+        "#0000fc",  # light blue
+        "#ff00ff",  # pink
+        "#7f7f7f",  # grey
+        "#d2d2d2",  # light grey
+    )
+    IRC_EXTENDED_COLORS = (
+        "#470000",
+        "#472100",
+        "#474700",
+        "#324700",
+        "#004700",
+        "#00472c",
+        "#004747",
+        "#002747",
+        "#000047",
+        "#2e0047",
+        "#470047",
+        "#47002a",
+        "#740000",
+        "#743a00",
+        "#747400",
+        "#517400",
+        "#007400",
+        "#007449",
+        "#007474",
+        "#004074",
+        "#000074",
+        "#4b0074",
+        "#740074",
+        "#740045",
+        "#b50000",
+        "#b56300",
+        "#b5b500",
+        "#7db500",
+        "#00b500",
+        "#00b571",
+        "#00b5b5",
+        "#0063b5",
+        "#0000b5",
+        "#7500b5",
+        "#b500b5",
+        "#b5006b",
+        "#ff0000",
+        "#ff8c00",
+        "#ffff00",
+        "#b2ff00",
+        "#00ff00",
+        "#00ffa0",
+        "#00ffff",
+        "#008cff",
+        "#0000ff",
+        "#a500ff",
+        "#ff00ff",
+        "#ff0098",
+        "#ff5959",
+        "#ffb459",
+        "#ffff71",
+        "#cfff60",
+        "#6fff6f",
+        "#65ffc9",
+        "#6dffff",
+        "#59b4ff",
+        "#5959ff",
+        "#c459ff",
+        "#ff66ff",
+        "#ff59bc",
+        "#ff9c9c",
+        "#ffd39c",
+        "#ffff9c",
+        "#e2ff9c",
+        "#9cff9c",
+        "#9cffdb",
+        "#9cffff",
+        "#9cd3ff",
+        "#9c9cff",
+        "#dc9cff",
+        "#ff9cff",
+        "#ff94d3",
+        "#000000",
+        "#131313",
+        "#282828",
+        "#363636",
+        "#4d4d4d",
+        "#656565",
+        "#818181",
+        "#9f9f9f",
+        "#bcbcbc",
+        "#e2e2e2",
+        "#ffffff",
     )
     NICK_COLORS = (
         "#d14f4f",
@@ -107,9 +217,10 @@ class TextChat(App):
         ("ctrl+h", "return_home", "Home"),
         ("ctrl+s", "open_settings", "Settings"),
         ("ctrl+w", "close_current_tab", "Close tab"),
-        ("ctrl+q", "request_quit", "Quit"),
+        Binding("ctrl+q", "request_quit", "Quit", priority=True),
         ("ctrl+shift+left", "move_tab_left", "Move tab left"),
         ("ctrl+shift+right", "move_tab_right", "Move tab right"),
+        Binding("ctrl+shift+c", "screen.copy_text", "Copy selected text", show=False),
     ]
 
     MODES = {
@@ -117,6 +228,19 @@ class TextChat(App):
         "settings": SettingsScreen,
         "quit": QuitScreen,
     }
+
+    @property
+    def clipboard(self) -> str:
+        """Return the OS clipboard when available, or Textual's local buffer."""
+        system_clipboard = read_from_system_clipboard()
+        if system_clipboard is not None:
+            return system_clipboard
+        return self._clipboard
+
+    def copy_to_clipboard(self, text: str) -> None:
+        """Copy text to Textual's local clipboard, OSC 52, and the OS clipboard."""
+        super().copy_to_clipboard(text)
+        copy_to_system_clipboard(text)
 
     async def on_mount(self) -> None:
         await create_table()
@@ -242,6 +366,11 @@ class TextChat(App):
         """Return the case-insensitive key used for IRC channel state."""
         return channel.casefold()
 
+    @staticmethod
+    def _private_pane_id(nickname):
+        """Return the case-insensitive tab ID used for direct messages."""
+        return nickname.lstrip("@+%&~").casefold()
+
     async def _ensure_channel_tab(self, channel):
         """Create a tab when local settings or ZNC expose a channel."""
         channel = channel.strip()
@@ -331,11 +460,12 @@ class TextChat(App):
 
     @classmethod
     def _message_text(cls, message):
-        text = Text(message)
+        text = cls._parse_irc_formatting(message)
+        rendered_message = text.plain
 
         # Use a stable, readable color for each nick. ``hash()`` is avoided
         # because Python randomizes it between application launches.
-        prefix = cls.MESSAGE_PREFIX_PATTERN.match(message)
+        prefix = cls.MESSAGE_PREFIX_PATTERN.match(rendered_message)
         if prefix is not None:
             nickname = prefix.group("nickname")
             digest = hashlib.blake2b(
@@ -356,7 +486,7 @@ class TextChat(App):
             )
             text.stylize("dim", prefix.end("nickname"), prefix.end())
 
-        for match in cls.URL_PATTERN.finditer(message):
+        for match in cls.URL_PATTERN.finditer(rendered_message):
             url = match.group().rstrip(".,!?;:)]}")
             if not url:
                 continue
@@ -368,19 +498,117 @@ class TextChat(App):
 
         return text
 
+    _IRC_TOGGLE_ATTRIBUTES = {
+        "\x02": "bold",
+        "\x16": "reverse",
+        "\x1d": "italic",
+        "\x1e": "strike",
+        "\x1f": "underline",
+    }
+
+    @classmethod
+    def _parse_irc_color(cls, message, index, foreground, background):
+        """Parse an optional mIRC color pair after ``\\x03`` and return new state."""
+        color_match = cls.IRC_COLOR_PATTERN.match(message, index)
+        if color_match is None:
+            return None, None, index
+
+        foreground = cls._irc_color(int(color_match["foreground"]))
+        background_code = color_match["background"]
+        if background_code is not None:
+            background = cls._irc_color(int(background_code))
+        return foreground, background, color_match.end()
+
+    @classmethod
+    def _parse_irc_formatting(cls, message):
+        """Convert IRC control codes in *message* into Rich styles.
+
+        IRC formatting is stateful: a color or emphasis control applies until
+        the matching control is sent again or a reset (``\\x0f``) appears.
+        Building the ``Text`` one run at a time removes those non-printing
+        controls while preserving the style active for each visible character.
+        """
+        text = Text()
+        state = {
+            "color": None,
+            "bgcolor": None,
+            "bold": False,
+            "italic": False,
+            "underline": False,
+            "reverse": False,
+            "strike": False,
+        }
+        index = 0
+        run_start = 0
+
+        def append_run(end):
+            if end != run_start:
+                text.append(message[run_start:end], style=Style(**state))
+
+        while index < len(message):
+            control = message[index]
+            if control not in "\x02\x03\x0f\x16\x1d\x1e\x1f":
+                index += 1
+                continue
+
+            append_run(index)
+            index += 1
+            run_start = index
+
+            toggle_attr = cls._IRC_TOGGLE_ATTRIBUTES.get(control)
+            if toggle_attr is not None:
+                state[toggle_attr] = not state[toggle_attr]
+            elif control == "\x03":
+                color, bgcolor, index = cls._parse_irc_color(
+                    message, index, state["color"], state["bgcolor"]
+                )
+                state["color"] = color
+                state["bgcolor"] = bgcolor
+                run_start = index
+            elif control == "\x0f":
+                for key in state:
+                    state[key] = None if key in ("color", "bgcolor") else False
+
+        append_run(len(message))
+        return text
+
+    @classmethod
+    def _irc_color(cls, code):
+        """Return the fixed RGB color for an IRC color code.
+
+        The first 16 mIRC colors are conventionally themeable. Colors 16-98
+        are the standard fixed extended palette, while 99 selects the default
+        foreground or background color.
+        """
+        if code < len(cls.IRC_COLORS):
+            return cls.IRC_COLORS[code]
+        if code < len(cls.IRC_COLORS) + len(cls.IRC_EXTENDED_COLORS):
+            return cls.IRC_EXTENDED_COLORS[code - len(cls.IRC_COLORS)]
+        return None
+
     @classmethod
     def _message_label(cls, message, classes=None):
         return ChatMessage(cls._message_text(message), markup=False, classes=classes)
 
-    def _append_message(self, pane, message_label):
-        """Mount a message and follow it once Textual has refreshed the layout."""
+    @staticmethod
+    def _scroll_tab_to_end(tabbed_content: TabbedContent, pane: TabPane) -> None:
+        """Scroll the chat view to the bottom if *pane* is still active."""
+        if tabbed_content.active_pane is pane:
+            tabbed_content.scroll_end(animate=False, force=True)
+
+    def _append_message(self, pane, message_label, *, scroll_to_end: bool = False):
+        """Mount a message and optionally scroll to the bottom after layout."""
         pane.mount(message_label)
+        if not scroll_to_end:
+            return
+
         tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        self.call_after_refresh(
-            tabbed_content.scroll_end,
-            animate=False,
-            force=True,
-        )
+        if tabbed_content.active_pane is pane:
+            message_label.call_after_refresh(
+                self._scroll_tab_to_end,
+                tabbed_content,
+                pane,
+            )
 
     def _set_tab_unread(self, pane, unread: bool, notification: bool = False) -> None:
         """Update an inactive tab's message and notification counters."""
@@ -474,14 +702,19 @@ class TextChat(App):
             force=True,
         )
 
-    def action_request_quit(self) -> None:
-        def check_quit(quit: bool) -> None:
-            if quit:
-                try:
-                    self.irc_client.stop()
-                except AttributeError:
-                    pass
+    def _stop_irc_client(self) -> None:
+        """Disconnect and stop the active IRC client if one exists."""
+        stop = getattr(getattr(self, "irc_client", None), "stop", None)
+        if callable(stop):
+            stop()
 
+    def action_request_quit(self) -> None:
+        if isinstance(self.screen, QuitScreen):
+            return
+
+        async def check_quit(quit: bool | None) -> None:
+            if quit:
+                await asyncio.to_thread(self._stop_irc_client)
                 self.exit()
 
         self.push_screen(QuitScreen(), check_quit)
@@ -535,13 +768,14 @@ class TextChat(App):
             return
 
         tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
+        pane_id = self._private_pane_id(nickname)
         try:
-            tabbed_content.get_pane(nickname)
+            tabbed_content.get_pane(pane_id)
         except NoMatches:
             await tabbed_content.add_pane(
-                TabPane(nickname, Label(), name=nickname, id=nickname)
+                TabPane(nickname, Label(), name=nickname, id=pane_id)
             )
-        tabbed_content.active = nickname
+        tabbed_content.active = pane_id
 
     @work(group="channel-tabs", exclusive=False, exit_on_error=False)
     async def open_channel_tab(self, channel) -> None:
@@ -684,10 +918,7 @@ class TextChat(App):
         await self.channel_ops.set_active_server(server.id)
         self.active_server_id = server.id
 
-        try:
-            self.irc_client.stop()
-        except AttributeError:
-            pass
+        await asyncio.to_thread(self._stop_irc_client)
 
         irc_screen = self.get_screen("irc", IRCScreen)
         if self.screen is not irc_screen:
@@ -734,6 +965,9 @@ class TextChat(App):
             case "/me":
                 await self._send_action(argument.strip())
 
+            case "/msg":
+                await self.irc_client._intercept_msg(message)
+
             case _:
                 self.notify(f"Unknown command: {command}")
 
@@ -763,6 +997,27 @@ class TextChat(App):
         self._append_message(
             self.tab,
             self._message_label(f"{now} <{self.irc_client.nickname}> {message}"),
+            scroll_to_end=True,
+        )
+
+    async def display_sent_private_message(self, nickname: str, message: str) -> None:
+        """Open a direct-message tab and display a successfully sent message."""
+        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
+        pane_id = self._private_pane_id(nickname)
+        try:
+            pane = tabbed_content.get_pane(pane_id)
+        except NoMatches:
+            await tabbed_content.add_pane(
+                TabPane(nickname, Label(), name=nickname, id=pane_id)
+            )
+            pane = tabbed_content.get_pane(pane_id)
+
+        tabbed_content.active = pane_id
+        now = datetime.now().strftime("%H:%M")
+        self._append_message(
+            pane,
+            self._message_label(f"{now} <{self.irc_client.nickname}> {message}"),
+            scroll_to_end=True,
         )
 
     async def _send_action(self, action: str) -> None:
@@ -799,6 +1054,7 @@ class TextChat(App):
                 f"{now} * {self.irc_client.nickname} {action}",
                 classes="italics",
             ),
+            scroll_to_end=True,
         )
 
     @on(ChatInput.Submitted)
@@ -870,64 +1126,41 @@ class TextChat(App):
         notification = self.irc_client.nickname in message
         if notification:
             self._notify(f"{time} <{sender}> {message}", title=channel)
-            self._append_message(
-                self.tab,
-                self._message_label(
-                    f"{time} <{sender}> {message}",
-                    classes="highlight",
-                ),
-            )
-        else:
-            self._append_message(
-                self.tab,
-                self._message_label(
-                    f"{time} <{sender}> {message}",
-                    classes=classes,
-                ),
-            )
+
+        self._append_message(
+            self.tab,
+            self._message_label(
+                f"{time} <{sender}> {message}",
+                classes="highlight" if notification else classes,
+            ),
+            scroll_to_end=notification,
+        )
 
         if mark_unread:
             self._mark_tab_unread_if_inactive(self.tab, notification=notification)
 
-    def received_private_message(self, time, sender, message, classes):
+    async def received_private_message(self, time, sender, message, classes):
         tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
+        pane_id = self._private_pane_id(sender)
 
         try:
-            self.tab = tabbed_content.get_pane(sender)
-            self._append_message(
-                self.tab,
-                self._message_label(
-                    f"{time} <{sender}> {message}",
-                    classes=classes,
-                ),
+            self.tab = tabbed_content.get_pane(pane_id)
+        except NoMatches:
+            await tabbed_content.add_pane(
+                TabPane(sender, Label(), name=sender, id=pane_id)
             )
+            self.tab = tabbed_content.get_pane(pane_id)
 
-            active_pane = tabbed_content.active_pane
-            if active_pane != self.tab:
-                self._notify(f"<{sender}> {message}", title="Private Message")
-
-            self._mark_tab_unread_if_inactive(self.tab, notification=True)
-
-        except Exception:
-            tabbed_content.add_pane(
-                TabPane(
-                    sender,
-                    Label(),
-                    name=sender,
-                    id=sender,
-                )
-            )
-
-            self.tab = tabbed_content.get_pane(sender)
-            self._append_message(
-                self.tab,
-                self._message_label(
-                    f"{time} <{sender}> {message}",
-                    classes=classes,
-                ),
-            )
-            self._mark_tab_unread_if_inactive(self.tab, notification=True)
+        self._append_message(
+            self.tab,
+            self._message_label(
+                f"{time} <{sender}> {message}",
+                classes=classes,
+            ),
+        )
+        if tabbed_content.active_pane != self.tab:
             self._notify(f"<{sender}> {message}", title="Private Message")
+        self._mark_tab_unread_if_inactive(self.tab, notification=True)
 
     def irc_action(self, time, channel, sender, action):
         """Render a CTCP ACTION received in a channel."""
@@ -947,19 +1180,23 @@ class TextChat(App):
                 line,
                 classes="highlight" if notification else "italics",
             ),
+            scroll_to_end=notification,
         )
         self._mark_tab_unread_if_inactive(self.tab, notification=notification)
 
-    def received_private_action(self, time, sender, action):
+    async def received_private_action(self, time, sender, action):
         """Render a CTCP ACTION received in a private-message tab."""
         tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
         line = f"{time} * {sender} {action}"
+        pane_id = self._private_pane_id(sender)
 
         try:
-            self.tab = tabbed_content.get_pane(sender)
+            self.tab = tabbed_content.get_pane(pane_id)
         except NoMatches:
-            tabbed_content.add_pane(TabPane(sender, Label(), name=sender, id=sender))
-            self.tab = tabbed_content.get_pane(sender)
+            await tabbed_content.add_pane(
+                TabPane(sender, Label(), name=sender, id=pane_id)
+            )
+            self.tab = tabbed_content.get_pane(pane_id)
 
         self._append_message(
             self.tab,
@@ -1058,7 +1295,7 @@ class TextChat(App):
         worker = get_current_worker()
 
         if not worker.is_cancelled:
-            self.received_private_message(time, sender, message, classes)
+            await self.received_private_message(time, sender, message, classes)
 
     @work(group="irc-actions", exclusive=False, exit_on_error=False)
     async def handle_irc_action(self, time, channel, sender, action):
@@ -1073,13 +1310,10 @@ class TextChat(App):
         worker = get_current_worker()
 
         if not worker.is_cancelled:
-            self.received_private_action(time, sender, action)
+            await self.received_private_action(time, sender, action)
 
-    async def on_shutdown(self):
-        try:
-            self.irc_client.stop()
-        except AttributeError:
-            pass
+    async def on_unmount(self) -> None:
+        await asyncio.to_thread(self._stop_irc_client)
 
 
 def _macos_event_loop():
@@ -1100,10 +1334,13 @@ def _macos_event_loop():
 def main():
     app = TextChat()
 
-    if sys.platform == "darwin":
-        app.run(loop=_macos_event_loop())
-    else:
-        app.run()
+    try:
+        if sys.platform == "darwin":
+            app.run(loop=_macos_event_loop())
+        else:
+            app.run()
+    finally:
+        app._stop_irc_client()
 
 
 if __name__ == "__main__":
