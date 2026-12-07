@@ -14,6 +14,7 @@ from textchat.db.base import create_table
 from textchat.db.db import ChannelOperations
 from textchat.notifications import request_desktop_notification_permission
 from textchat.notifications import send_desktop_notification
+from textchat.screens.invited import InvitedScreen
 from textchat.screens.irc import IRCScreen
 from textchat.screens.kicked import KickedScreen
 from textchat.screens.networks import NetworkPickerScreen
@@ -21,6 +22,7 @@ from textchat.screens.quit import QuitScreen
 from textchat.screens.settings import SettingsScreen
 from textchat.screens.whois import WhoisScreen
 from textchat.utils.channels import load_channels
+from textchat.utils.chatlog import ChatLogger
 from textchat.utils.clipboard import copy_to_system_clipboard
 from textchat.utils.clipboard import read_from_system_clipboard
 from textchat.utils.nickcomplete import NickCompletion
@@ -248,6 +250,12 @@ class TextChat(App):
         self.channel_ops = ChannelOperations()
         self.spellcheck_settings = await self.channel_ops.get_spellcheck_settings()
         self.sidebar_color = await self.channel_ops.get_sidebar_color()
+        self.logging_settings = await self.channel_ops.get_logging_settings()
+        self.chat_logger = ChatLogger(
+            enabled=self.logging_settings["enabled"],
+            directory=self.logging_settings["directory"],
+        )
+        self.active_network_name = "default"
 
         self.channel_list = None
         # IRC prefixes are per-channel: the same nick may be in one channel but
@@ -270,6 +278,7 @@ class TextChat(App):
             "/whois",
             "/close",
             "/kick",
+            "/invite",
             "/nick",
             "/me",
         ]
@@ -292,6 +301,17 @@ class TextChat(App):
         except NoMatches:
             # The settings screen can be displayed before the IRC screen mounts.
             pass
+
+    def apply_logging_settings(self) -> None:
+        """Apply updated chat logging settings to the live ChatLogger."""
+        logger = getattr(self, "chat_logger", None)
+        settings = getattr(self, "logging_settings", None)
+        if logger is None or settings is None:
+            return
+        logger.configure(
+            enabled=settings["enabled"],
+            directory=settings["directory"],
+        )
 
     @on(ChatInput.Changed)
     def save_active_tab_draft(self, event: ChatInput.Changed) -> None:
@@ -596,9 +616,18 @@ class TextChat(App):
         if tabbed_content.active_pane is pane:
             tabbed_content.scroll_end(animate=False, force=True)
 
+    def _log_message(self, pane: TabPane, message_label: ChatMessage) -> None:
+        """Write a rendered message line to the active target's chat log."""
+        logger = getattr(self, "chat_logger", None)
+        if logger is None or not pane.name:
+            return
+        network = getattr(self, "active_network_name", None) or "default"
+        logger.log_message(network, pane.name, str(message_label.content))
+
     def _append_message(self, pane, message_label, *, scroll_to_end: bool = False):
         """Mount a message and optionally scroll to the bottom after layout."""
         pane.mount(message_label)
+        self._log_message(pane, message_label)
         if not scroll_to_end:
             return
 
@@ -859,6 +888,73 @@ class TextChat(App):
 
         self.push_screen(KickedScreen(channel, kicker, reason), handle_choice)
 
+    async def invite_to_channel(self, argument: str) -> None:
+        """Send an IRC INVITE for ``/invite <nickname> [channel]``."""
+        parts = argument.split()
+        if not parts:
+            self.notify("Usage: /invite <nickname> [channel]")
+            return
+
+        if len(parts) == 1:
+            tabbed = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
+            pane = tabbed.active_pane
+            channel = pane.name if pane else None
+            if not channel or channel[0] not in "#&!+":
+                self.notify("Usage: /invite <nickname> <channel>")
+                return
+            nickname = parts[0]
+        elif len(parts) == 2:
+            nickname, channel = parts
+        else:
+            self.notify("Usage: /invite <nickname> [channel]")
+            return
+
+        try:
+            await self.irc_client._intercept_invite(f"/invite {nickname} {channel}")
+        except ServerNotConnectedError:
+            self._request_reconnect(
+                "Connection lost. Reconnecting… Invite was not sent."
+            )
+
+    @work(group="irc-invites", exclusive=False, exit_on_error=False)
+    async def handle_invite_sent(self, channel: str, nickname: str) -> None:
+        """Confirm an outgoing IRC invitation in the UI and channel tab."""
+        self.notify(f"Invited {nickname} to {channel}", title="Invite")
+        try:
+            pane = (
+                self.get_screen("irc", IRCScreen)
+                .query_one(TabbedContent)
+                .get_pane(self._channel_pane_id(channel))
+            )
+        except NoMatches:
+            return
+
+        now = datetime.now().strftime("%H:%M")
+        self._append_message(
+            pane,
+            self._message_label(
+                f"{now} * Invited {nickname} to {channel}",
+                classes="italics",
+            ),
+        )
+
+    @work(group="irc-invites", exclusive=False, exit_on_error=False)
+    async def handle_incoming_invite(self, channel: str, inviter: str) -> None:
+        """Notify the user of an incoming invitation and offer to join."""
+        self._notify(f"{inviter} invited you to {channel}", title="Channel Invite")
+
+        async def handle_choice(join: bool | None) -> None:
+            if not join:
+                return
+            try:
+                await self.irc_client.join_channel(channel)
+            except ServerNotConnectedError:
+                self._request_reconnect(
+                    "Connection lost. Reconnecting… Could not join channel."
+                )
+
+        self.push_screen(InvitedScreen(channel, inviter), handle_choice)
+
     def _request_reconnect(self, message: str) -> bool:
         """Start one reconnect worker after an attempted send has failed."""
         if (
@@ -908,6 +1004,18 @@ class TextChat(App):
         self.notification_counts.clear()
         self.channel_list = None
 
+    @staticmethod
+    def _network_log_name(server) -> str:
+        name = (
+            server.profile_name
+            or server.connection_address
+            or server.server_address
+            or "default"
+        )
+        if server.znc_network and server.znc_network not in name:
+            return f"{name}-{server.znc_network}"
+        return name
+
     async def connect_saved_server(self, server_id) -> None:
         """Make one saved profile active and reconnect the single IRC client."""
         server = await self.channel_ops.get_server_info(server_id)
@@ -917,6 +1025,7 @@ class TextChat(App):
 
         await self.channel_ops.set_active_server(server.id)
         self.active_server_id = server.id
+        self.active_network_name = self._network_log_name(server)
 
         await asyncio.to_thread(self._stop_irc_client)
 
@@ -959,6 +1068,10 @@ class TextChat(App):
                     await self.irc_client._intercept_kick(message)
                 else:
                     await self.kick_from_current_channel(argument)
+
+            case "/invite":
+                await self.invite_to_channel(argument)
+
             case "/nick":
                 await self.irc_client._intercept_nick(message)
 

@@ -93,11 +93,11 @@ QuitScreen {
     align: center middle;
 }
 
-WhoisScreen, PrivateMessageScreen, KickedScreen, NetworkPickerScreen {
+WhoisScreen, PrivateMessageScreen, KickedScreen, InvitedScreen, NetworkPickerScreen {
     align: center middle;
 }
 
-#whois-dialog, #private-message-dialog, #kicked-dialog, #network-picker-dialog {
+#whois-dialog, #private-message-dialog, #kicked-dialog, #invited-dialog, #network-picker-dialog {
     width: 60;
     height: auto;
     max-height: 80%;
@@ -107,13 +107,13 @@ WhoisScreen, PrivateMessageScreen, KickedScreen, NetworkPickerScreen {
     content-align: left top;
 }
 
-#whois-title, #private-message-title, #kicked-title, #network-picker-title {
+#whois-title, #private-message-title, #kicked-title, #invited-title, #network-picker-title {
     margin-bottom: 1;
     color: $accent;
     text-style: bold;
 }
 
-#whois-actions, #private-message-actions, #kicked-actions, #network-picker-actions {
+#whois-actions, #private-message-actions, #kicked-actions, #invited-actions, #network-picker-actions {
     height: auto;
     margin-top: 1;
 }

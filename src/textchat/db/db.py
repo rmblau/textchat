@@ -2,6 +2,7 @@ from sqlalchemy import delete
 from sqlalchemy import select
 from sqlalchemy import update
 
+from ..utils.chatlog import default_log_directory
 from .base import AppSetting
 from .base import Channels
 from .base import ServerInfo
@@ -73,6 +74,45 @@ class ChannelOperations:
             "enabled": bool(enabled),
             "delay_ms": delay_ms,
             "suggestion_limit": suggestion_limit,
+        }
+
+    async def get_logging_settings(self):
+        """Return global chat logging preferences with safe defaults."""
+        defaults = {
+            "enabled": True,
+            "directory": str(default_log_directory()),
+        }
+        async with Session() as session:
+            result = await session.execute(
+                select(AppSetting).where(
+                    AppSetting.key.in_(["logging_enabled", "logging_directory"])
+                )
+            )
+        values = {setting.key: setting.value for setting in result.scalars()}
+        defaults["enabled"] = values.get("logging_enabled", "true") == "true"
+        directory = values.get("logging_directory", "").strip()
+        if directory:
+            defaults["directory"] = directory
+        return defaults
+
+    async def save_logging_settings(self, enabled, directory):
+        """Persist global chat logging preferences."""
+        clean_directory = str(directory).strip() or str(default_log_directory())
+        values = {
+            "logging_enabled": str(bool(enabled)).lower(),
+            "logging_directory": clean_directory,
+        }
+        async with Session() as session:
+            for key, value in values.items():
+                setting = await session.get(AppSetting, key)
+                if setting is None:
+                    session.add(AppSetting(key=key, value=value))
+                else:
+                    setting.value = value
+            await session.commit()
+        return {
+            "enabled": bool(enabled),
+            "directory": clean_directory,
         }
 
     async def get_channels(self, server_id=None):
