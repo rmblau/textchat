@@ -18,6 +18,9 @@ def _prepare_test_app(monkeypatch):
     async def fake_spellcheck_settings(self):
         return {"enabled": False, "delay_ms": 250, "suggestion_limit": 5}
 
+    async def fake_logging_settings(self):
+        return {"enabled": False, "directory": "/tmp/textchat-test-logs"}
+
     async def fake_sidebar_color(self):
         return "green"
 
@@ -36,6 +39,11 @@ def _prepare_test_app(monkeypatch):
         ircchat_module.ChannelOperations,
         "get_spellcheck_settings",
         fake_spellcheck_settings,
+    )
+    monkeypatch.setattr(
+        ircchat_module.ChannelOperations,
+        "get_logging_settings",
+        fake_logging_settings,
     )
     monkeypatch.setattr(
         ircchat_module.ChannelOperations,
@@ -179,6 +187,7 @@ ircchat_module.create_table = noop
 TextChat.request_macos_notification_permission = lambda self: None
 TextChat.show_network_picker = noop
 ircchat_module.ChannelOperations.get_spellcheck_settings = lambda self: noop()
+ircchat_module.ChannelOperations.get_logging_settings = lambda self: asyncio.sleep(0, result={"enabled": False, "directory": "/tmp/textchat-test-logs"})
 ircchat_module.ChannelOperations.get_sidebar_color = lambda self: asyncio.sleep(0, result="green")
 ircchat_module.ChannelOperations.get_servers = lambda self: asyncio.sleep(0, result=[SimpleNamespace(id=1)])
 

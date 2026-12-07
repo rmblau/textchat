@@ -283,13 +283,18 @@ class IRCApp(SimpleIRCClient):
         if command != "/invite":
             return False
 
-        parts = rest.split(maxsplit=1)
-        if len(parts) < 2:
+        parts = rest.split()
+        if len(parts) != 2:
             self.app.notify("Usage: /invite <nickname> <channel>")
             return True
 
         nickname, channel = parts
-        self.connection.invite(nickname.lstrip("@+%&~"), channel)
+        nickname = nickname.lstrip("@+%&~")
+        if not nickname or not channel or channel[0] not in "#&!+":
+            self.app.notify("Usage: /invite <nickname> <channel>")
+            return True
+
+        self.connection.invite(nickname, channel)
         return True
 
     async def _intercept_nick(self, message):
@@ -304,23 +309,35 @@ class IRCApp(SimpleIRCClient):
         self.connection.nick(new_nick.strip())
         return True
 
+    async def join_channel(self, channel: str) -> bool:
+        """Join *channel*, persist it to the active profile, and open its tab."""
+        channel = channel.strip()
+        if not channel:
+            return False
+
+        if any(existing.casefold() == channel.casefold() for existing in self.channels):
+            self.app.notify(f"Already in {channel}!")
+            return False
+
+        self.connection.join(channel)
+        self.channels.append(channel)
+
+        channel_ops = ChannelOperations()
+        await channel_ops.add_channel_to_list(
+            channel,
+            self.app.active_server_id,
+        )
+        await self.app._ensure_channel_tab(channel)
+        return True
+
     async def _intercept_join(self, message):
         if message.startswith("/join"):
-            channel = message.split()[1]
+            parts = message.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                self.app.notify("Usage: /join <channel>")
+                return True
 
-            if channel not in self.channels:
-                self.connection.join(channel)
-                self.channels.append(channel)
-
-                channel_ops = ChannelOperations()
-                await channel_ops.add_channel_to_list(
-                    channel,
-                    self.app.active_server_id,
-                )
-                await self.app._ensure_channel_tab(channel)
-            else:
-                self.app.notify(f"Already in {channel}!")
-
+            await self.join_channel(parts[1].split()[0])
             return True
 
         return False
@@ -376,11 +393,56 @@ class IRCApp(SimpleIRCClient):
     def on_nosuchnick(self, connection, event):
         info = self._whois_info(event)
         if info is None:
+            if event.arguments:
+                target = event.arguments[0]
+                detail = (
+                    event.arguments[-1]
+                    if len(event.arguments) > 1
+                    else "No such nick/channel"
+                )
+                self.app.notify(f"{target}: {detail}", severity="warning")
             return
 
         info.error = event.arguments[-1] if len(event.arguments) > 1 else "No such nick"
         self._whois_requests.pop(info.nickname.casefold(), None)
         self.app.handle_whois_result(info)
+
+    def on_inviting(self, connection, event):
+        """Confirm an outgoing channel invitation returned by RPL_INVITING."""
+        if len(event.arguments) < 2:
+            return
+
+        nickname, channel = event.arguments[:2]
+        self.app.handle_invite_sent(channel, nickname)
+
+    def on_invite(self, connection, event):
+        """Notify the UI when another user invites us to a channel."""
+        if not event.arguments:
+            return
+
+        inviter = event.source.nick if event.source else "Server"
+        channel = event.arguments[0]
+        self.app.handle_incoming_invite(channel, inviter)
+
+    def _notify_channel_error(self, event, default_message: str) -> None:
+        if not event.arguments:
+            self.app.notify(default_message, severity="warning")
+            return
+
+        detail = event.arguments[-1] if len(event.arguments) > 1 else default_message
+        self.app.notify(f"{event.arguments[0]}: {detail}", severity="warning")
+
+    def on_useronchannel(self, connection, event):
+        """Notify when an /invite target is already in the channel."""
+        self._notify_channel_error(event, "User is already on channel")
+
+    def on_inviteonlychan(self, connection, event):
+        """Notify when joining a channel requires an invitation."""
+        self._notify_channel_error(event, "Cannot join channel (+i)")
+
+    def on_chanoprivsneeded(self, connection, event):
+        """Notify when a channel action requires operator privileges."""
+        self._notify_channel_error(event, "You're not a channel operator")
 
     def on_endofwhois(self, connection, event):
         info = self._whois_info(event)

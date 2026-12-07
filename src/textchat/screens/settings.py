@@ -16,6 +16,7 @@ from textual.widgets import Select
 
 from ..db.db import ChannelOperations
 from ..utils.channels import load_channels
+from ..utils.chatlog import default_log_directory
 from ..widgets.address import ServerAddress
 from ..widgets.address import ServerPort
 from ..widgets.channels import Channels
@@ -88,12 +89,25 @@ class SettingsScreen(Screen):
             yield Label("Maximum F2 suggestions", classes="settings-label")
             yield Input(value="3", type="integer", id="spellcheck_suggestion_limit")
             yield Button("Save spell check", id="save-spellcheck")
+            yield Label("Logging", classes="settings-title")
+            yield Label(
+                "Save plain-text channel and private message logs per network.",
+                classes="settings-help",
+            )
+            yield Checkbox("Enable chat logging", True, id="logging_enabled")
+            yield Label("Log directory", classes="settings-label")
+            yield Input(
+                value=str(default_log_directory()),
+                id="logging_directory",
+            )
+            yield Button("Save logging", id="save-logging")
         yield Footer()
 
     async def on_mount(self):
         await create_table()
         await self._load_appearance_settings()
         await self._load_spellcheck_settings()
+        await self._load_logging_settings()
         active_server = await self.channel_ops.get_server_info()
         await self._refresh_server_selector(
             active_server.id if active_server is not None else None
@@ -171,6 +185,23 @@ class SettingsScreen(Screen):
             suggestion_limit,
         )
         self.app.spellcheck_settings = settings
+        return settings
+
+    async def _load_logging_settings(self):
+        settings = await self.channel_ops.get_logging_settings()
+        self.query_one("#logging_enabled", Checkbox).value = settings["enabled"]
+        self.query_one("#logging_directory", Input).value = settings["directory"]
+
+    async def _save_logging_settings(self):
+        enabled = self.query_one("#logging_enabled", Checkbox).value
+        directory = self.query_one("#logging_directory", Input).value.strip()
+        if not directory:
+            self.notify("Log directory cannot be empty.")
+            return None
+
+        settings = await self.channel_ops.save_logging_settings(enabled, directory)
+        self.app.logging_settings = settings
+        self.app.apply_logging_settings()
         return settings
 
     async def _load_server(self, server):
@@ -264,6 +295,11 @@ class SettingsScreen(Screen):
             settings = await self._save_spellcheck_settings()
             if settings is not None:
                 self.notify("Spellcheck settings saved.")
+            return
+        if event.button.id == "save-logging":
+            settings = await self._save_logging_settings()
+            if settings is not None:
+                self.notify("Logging settings saved.")
             return
         if event.button.id == "new-server":
             self.query_one("#server-selector", Select).value = Select.NULL
