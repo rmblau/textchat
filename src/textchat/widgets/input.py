@@ -1,3 +1,5 @@
+import re
+
 from textchat.utils.spellcheck import DEFAULT_SPELLCHECK_DELAY_MS
 from textchat.utils.spellcheck import DEFAULT_SPELLCHECK_ENABLED
 from textchat.utils.spellcheck import DEFAULT_SPELLCHECK_SUGGESTION_LIMIT
@@ -11,7 +13,17 @@ from textual.widgets import Input
 
 
 class ChatInput(Input):
-    BINDINGS = [Binding("f2", "correct_word", "Correct spelling")]
+    BINDINGS = [
+        Binding("f2", "correct_word", "Correct spelling"),
+        Binding("ctrl+shift+c", "copy", "Copy selected text", show=False),
+        Binding("super+x", "cut", "Cut selected text", show=False),
+        Binding(
+            "super+v,ctrl+shift+v",
+            "paste",
+            "Paste text from the clipboard",
+            show=False,
+        ),
+    ]
 
     def __init__(self, *args, **kwargs) -> None:
         self._spellcheck_ready = True
@@ -141,6 +153,29 @@ class ChatInput(Input):
         if word.istitle():
             return correction.capitalize()
         return correction
+
+    @staticmethod
+    def _sanitize_pasted_text(text: str) -> str:
+        """Collapse line breaks so pasted text stays valid in a single-line IRC input."""
+        return re.sub(r"[\r\n]+", " ", text.strip("\r\n"))
+
+    def _paste_text(self, text: str) -> None:
+        """Sanitize and insert pasted text at the current cursor or selection."""
+        pasted = self._sanitize_pasted_text(text)
+        if not pasted:
+            return
+        start, end = self.selection
+        self.replace(pasted, start, end)
+
+    def action_paste(self) -> None:
+        """Paste single-line sanitized text from the clipboard."""
+        self._paste_text(self.app.clipboard)
+
+    def _on_paste(self, event: events.Paste) -> None:
+        """Insert pasted text without dropping content after the first newline."""
+        self._paste_text(event.text)
+        event.prevent_default()
+        event.stop()
 
     async def _on_key(self, event: events.Key) -> None:
         if event.key == "tab" and self.app.complete_nickname(self):

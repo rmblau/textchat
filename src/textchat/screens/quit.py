@@ -1,10 +1,15 @@
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Grid
 from textual.screen import ModalScreen
-from textual.widgets import Button, Label
+from textual.widgets import Button
+from textual.widgets import Label
 
-class QuitScreen(ModalScreen[bool]):  
+
+class QuitScreen(ModalScreen[bool]):
     """Screen with a dialog to quit."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
     def compose(self) -> ComposeResult:
         yield Grid(
@@ -14,9 +19,12 @@ class QuitScreen(ModalScreen[bool]):
             id="dialog",
         )
 
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "quit":
             self.dismiss(True)
-            
+
         else:
             self.dismiss(False)
