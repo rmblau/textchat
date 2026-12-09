@@ -1,10 +1,83 @@
-#chat-input {
+#input-bar {
+    width: 1fr;
+    height: auto;
     margin: 1;
+}
+
+#chat-input {
+    width: 1fr;
+}
+
+#chat-input.disconnected {
+    border: tall $error;
+}
+
+#reconnect-button {
+    width: auto;
+    min-width: 14;
+    margin-left: 1;
+    display: none;
+}
+
+#reconnect-button.visible {
+    display: block;
 }
 
 #chat-layout {
     width: 1fr;
     height: 1fr;
+}
+
+#chat-column {
+    width: 1fr;
+    height: 1fr;
+    content-align: left top;
+}
+
+#search-bar {
+    width: 1fr;
+    height: auto;
+    padding: 0 1;
+    display: none;
+}
+
+#search-bar.visible {
+    display: block;
+}
+
+#search-input {
+    width: 1fr;
+}
+
+#search-status {
+    width: auto;
+    min-width: 10;
+    height: 3;
+    content-align: center middle;
+    padding: 0 1;
+    color: $text-muted;
+}
+
+#search-prev, #search-next, #search-close {
+    width: auto;
+    min-width: 7;
+    margin-left: 1;
+}
+
+.search-match {
+    background: $accent 25%;
+}
+
+.search-current {
+    background: $warning 45%;
+    text-style: bold;
+}
+
+.unread-marker {
+    width: 1fr;
+    text-align: center;
+    color: $warning;
+    text-style: bold;
 }
 
 Dropdown {
@@ -30,9 +103,24 @@ SettingsScreen {
     overflow-y: auto;
 }
 
-#profile-actions {
+#profile-actions, #settings-help-actions {
     height: auto;
     margin-top: 1;
+}
+
+#logging-directory-row {
+    width: 1fr;
+    height: auto;
+}
+
+#logging_directory {
+    width: 1fr;
+}
+
+#browse-log-dir {
+    width: auto;
+    min-width: 12;
+    margin-left: 1;
 }
 
 .settings-title {
@@ -79,12 +167,29 @@ Toast {
     margin-top: 2;
 }
 
+#topic-row {
+    width: 1fr;
+    height: auto;
+    align-vertical: middle;
+}
+
 #topic-bar {
     width: 1fr;
     height: auto;
     max-height: 5;
     color: $text-muted;
     overflow-y: auto;
+}
+
+#edit-topic-button {
+    width: auto;
+    min-width: 12;
+    margin-left: 1;
+    display: none;
+}
+
+#edit-topic-button.visible {
+    display: block;
 }
 .italics {
     text-style: italic;
@@ -93,12 +198,12 @@ QuitScreen {
     align: center middle;
 }
 
-WhoisScreen, PrivateMessageScreen, KickedScreen, InvitedScreen, NetworkPickerScreen {
+WhoisScreen, PrivateMessageScreen, KickedScreen, InvitedScreen, NetworkPickerScreen, TopicScreen, DirectoryPickerScreen, ChannelListScreen, KeyboardShortcutsScreen, SlashCommandsScreen {
     align: center middle;
 }
 
-#whois-dialog, #private-message-dialog, #kicked-dialog, #invited-dialog, #network-picker-dialog {
-    width: 60;
+#whois-dialog, #private-message-dialog, #kicked-dialog, #invited-dialog, #network-picker-dialog, #topic-dialog {
+    width: 64;
     height: auto;
     max-height: 80%;
     padding: 1 2;
@@ -107,15 +212,100 @@ WhoisScreen, PrivateMessageScreen, KickedScreen, InvitedScreen, NetworkPickerScr
     content-align: left top;
 }
 
-#whois-title, #private-message-title, #kicked-title, #invited-title, #network-picker-title {
+#channel-list-dialog {
+    width: 84;
+    height: 80%;
+    max-height: 32;
+    padding: 1 2;
+    border: thick $background 80%;
+    background: $surface;
+    content-align: left top;
+}
+
+#channel-list-filter {
+    margin-bottom: 1;
+}
+
+#channel-list-status {
+    height: auto;
+    margin-bottom: 1;
+    color: $text-muted;
+}
+
+#channel-list-table {
+    height: 1fr;
+    border: round $background-lighten-2;
+    margin-bottom: 1;
+}
+
+#shortcuts-dialog, #commands-dialog {
+    width: 90;
+    height: 80%;
+    max-height: 32;
+    padding: 1 2;
+    border: thick $background 80%;
+    background: $surface;
+    content-align: left top;
+}
+
+#shortcuts-tip, #commands-tip {
+    height: auto;
+    margin-bottom: 1;
+    color: $text-muted;
+}
+
+#shortcuts-table, #commands-table {
+    height: 1fr;
+    border: round $background-lighten-2;
+    margin-bottom: 1;
+}
+
+#dir-picker-dialog {
+    width: 72;
+    height: 80%;
+    max-height: 30;
+    padding: 1 2;
+    border: thick $background 80%;
+    background: $surface;
+    content-align: left top;
+}
+
+#dir-picker-nav {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#dir-picker-nav Button {
+    width: auto;
+    min-width: 10;
+    margin-right: 1;
+}
+
+#dir-picker-tree {
+    height: 1fr;
+    border: round $background-lighten-2;
+    margin-bottom: 1;
+}
+
+#selected-directory {
+    margin-bottom: 1;
+}
+
+#whois-title, #private-message-title, #kicked-title, #invited-title, #network-picker-title, #topic-title, #dir-picker-title, #channel-list-title, #shortcuts-title, #commands-title {
     margin-bottom: 1;
     color: $accent;
     text-style: bold;
 }
 
-#whois-actions, #private-message-actions, #kicked-actions, #invited-actions, #network-picker-actions {
+#whois-actions, #whois-mod-actions, #private-message-actions, #kicked-actions, #invited-actions, #network-picker-actions, #topic-actions, #dir-picker-actions, #channel-list-actions, #shortcuts-actions, #commands-actions {
     height: auto;
     margin-top: 1;
+}
+
+#whois-actions Button, #whois-mod-actions Button, #channel-list-actions Button {
+    width: 1fr;
+    min-width: 8;
+    margin-right: 1;
 }
 
 .whois-error {

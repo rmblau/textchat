@@ -1,43 +1,90 @@
-import functools
+import os
+import socket
 import ssl
 import threading
-from dataclasses import dataclass
-from dataclasses import field
+import time
 from datetime import datetime
 
 import irc
 from irc.client import SimpleIRCClient
 
-from .db.db import ChannelOperations
+from .db.db import ChannelOperations  # noqa: F401 - kept for test monkeypatching
+from .irc.capabilities import CapNegotiationMixin
+from .irc.channels import ChannelAndRosterMixin
+from .irc.commands import ClientCommandsMixin
+from .irc.models import WhoisInfo  # noqa: F401 - re-exported
+from .irc.status_replies import ERROR_NUMERIC_DEFAULTS
+from .irc.status_replies import INFO_NUMERIC_EVENTS
+from .irc.status_replies import ServerRepliesMixin
+from .irc.whois import WhoisMixin
+from .utils.irc_message import extract_irc_nickname
+from .utils.irc_message import match_ignore_mask
+
+_FALLBACK_CA_FILES = (
+    "/private/etc/ssl/cert.pem",
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/opt/homebrew/etc/ca-certificates/cert.pem",
+    "/usr/local/etc/ca-certificates/cert.pem",
+    "/opt/homebrew/etc/openssl@3/cert.pem",
+    "/usr/local/etc/openssl@3/cert.pem",
+)
 
 
-@dataclass
-class WhoisInfo:
-    """Information returned by one IRC WHOIS response."""
-
-    nickname: str
-    username: str | None = None
-    hostname: str | None = None
-    realname: str | None = None
-    server: str | None = None
-    server_info: str | None = None
-    account: str | None = None
-    channels: list[str] = field(default_factory=list)
-    idle_seconds: int | None = None
-    error: str | None = None
+def _certifi_ca_path() -> str | None:
+    try:
+        import certifi
+    except ImportError:
+        return None
+    path = certifi.where()
+    return path if path and os.path.isfile(path) else None
 
 
-class IRCApp(SimpleIRCClient):
-    _STATUS_PREFIXES = {
-        "q": "~",
-        "a": "&",
-        "o": "@",
-        "h": "%",
-        "v": "+",
-    }
-    _STATUS_PREFIX_ORDER = "~&@%+"
-    _MODES_WITH_ARGUMENT = frozenset("beIqahov")
-    _MODES_WITH_ARGUMENT_WHEN_SET = frozenset("kl")
+def _create_tls_context(*, verify_tls: bool = True) -> ssl.SSLContext:
+    """Create an SSLContext, falling back to certifi/system CAs if store is empty."""
+    context = ssl.create_default_context()
+    if not verify_tls:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context
+
+    if context.cert_store_stats().get("x509_ca", 0) > 0:
+        return context
+
+    candidates: list[str] = []
+    certifi_path = _certifi_ca_path()
+    if certifi_path:
+        candidates.append(certifi_path)
+    candidates.extend(_FALLBACK_CA_FILES)
+
+    for cafile in candidates:
+        if not os.path.isfile(cafile):
+            continue
+        try:
+            fallback = ssl.create_default_context(cafile=cafile)
+        except (OSError, ssl.SSLError):
+            continue
+        if fallback.cert_store_stats().get("x509_ca", 0) > 0:
+            return fallback
+
+    return context
+
+
+class IRCApp(
+    CapNegotiationMixin,
+    ServerRepliesMixin,
+    ChannelAndRosterMixin,
+    WhoisMixin,
+    ClientCommandsMixin,
+    SimpleIRCClient,
+):
+    """Stateful IRC/ZNC protocol client backed by focused IRC mixins."""
+
+    PING_INTERVAL_SECONDS = 30.0
+    PING_TIMEOUT_SECONDS = 15.0
+    CONNECT_TIMEOUT_SECONDS = 15.0
+    ECHO_WINDOW_SECONDS = 15.0
 
     def __init__(
         self,
@@ -49,8 +96,12 @@ class IRCApp(SimpleIRCClient):
         znc_username=None,
         znc_network=None,
         use_tls=False,
+        verify_tls=True,
         channels=None,
         sasl_login=None,
+        ping_interval=None,
+        ping_timeout=None,
+        connect_timeout=None,
     ):
         super().__init__()
 
@@ -67,6 +118,7 @@ class IRCApp(SimpleIRCClient):
         self.znc_username = znc_username
         self.znc_network = znc_network
         self.use_tls = use_tls
+        self.verify_tls = bool(verify_tls)
 
         self.channels = channels if channels is not None else []
         self.sasl_login = sasl_login
@@ -76,10 +128,38 @@ class IRCApp(SimpleIRCClient):
         self._welcome_timer: threading.Timer | None = None
         self._running = False
         self._stopping = False
+        self._intentional_stop = False
+        self._connection_lost_notified = False
+        self._last_activity = 0.0
+        self._ping_sent_at: float | None = None
+        self.ping_interval = (
+            self.PING_INTERVAL_SECONDS if ping_interval is None else ping_interval
+        )
+        self.ping_timeout = (
+            self.PING_TIMEOUT_SECONDS if ping_timeout is None else ping_timeout
+        )
+        self.connect_timeout = (
+            self.CONNECT_TIMEOUT_SECONDS if connect_timeout is None else connect_timeout
+        )
         self.channel_users = {}
+        self.channel_user_modes = {}
         self.channel_names = {}
         self._names_in_progress = set()
         self._whois_requests = {}
+        self._whowas_requests = {}
+        self._channel_list_entries = []
+        self._list_browser_active = False
+        self._list_browser_last_update = 0.0
+        self.isupport = {}
+        self.enabled_caps = set()
+        self._available_caps = set()
+        self._cap_in_progress = False
+        self._pending_sasl = False
+        self.away_users = {}
+        self.user_accounts = {}
+        self.user_modes = set()
+        self._welcomed = False
+        self._nick_retry_count = 0
 
     @staticmethod
     def _channel_key(channel):
@@ -87,63 +167,62 @@ class IRCApp(SimpleIRCClient):
 
     @staticmethod
     def _nickname_key(nickname):
-        return nickname.lstrip("@+%&~").casefold()
+        return extract_irc_nickname(nickname).casefold()
 
-    def _publish_channel_users(self, channel):
-        """Refresh the UI with members belonging to just this channel."""
-        channel_key = self._channel_key(channel)
-        self.app.update_channel_tree(
-            self.channel_names.get(channel_key, channel),
-            self.channel_users.get(channel_key, set()).copy(),
-        )
+    @property
+    def supports_echo_message(self) -> bool:
+        """Return whether the server negotiated IRCv3 ``echo-message``."""
+        return "echo-message" in self.enabled_caps
 
-    def _remove_user_from_channel(self, channel, nickname):
-        channel_key = self._channel_key(channel)
-        users = self.channel_users.get(channel_key)
-        if users is None:
-            return
+    @staticmethod
+    def _parse_server_time(event) -> tuple[datetime, bool]:
+        """Return ``(local_datetime, from_server_tag)`` for an IRC event."""
+        for tag in getattr(event, "tags", None) or ():
+            if not isinstance(tag, dict) or tag.get("key") != "time":
+                continue
+            raw_value = tag.get("value")
+            if not raw_value:
+                continue
+            normalized = (
+                f"{raw_value[:-1]}+00:00" if raw_value.endswith("Z") else raw_value
+            )
+            try:
+                parsed = datetime.fromisoformat(normalized)
+            except ValueError:
+                continue
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone()
+            return parsed, True
+        return datetime.now(), False
 
-        nickname_key = self._nickname_key(nickname)
-        self.channel_users[channel_key] = {
-            user for user in users if self._nickname_key(user) != nickname_key
-        }
-        self._publish_channel_users(channel)
+    def _format_datetime(self, dt: datetime | None = None) -> str:
+        """Format a local datetime using the app's configured timestamp format."""
+        target = dt or datetime.now()
+        formatter = getattr(self.app, "format_timestamp", None)
+        if callable(formatter):
+            return formatter(target)
+        return f"{target.hour}:{target.minute:02d}"
 
-    def _update_user_status(self, channel, nickname, mode, adding):
-        """Apply one channel privilege mode to the cached NAMES entry."""
-        channel_key = self._channel_key(channel)
-        users = self.channel_users.setdefault(channel_key, set())
-        nickname_key = self._nickname_key(nickname)
-        existing = next(
-            (user for user in users if self._nickname_key(user) == nickname_key),
-            None,
-        )
-        base_nickname = (
-            existing.lstrip("@+%&~") if existing else nickname.lstrip("@+%&~")
-        )
-        prefixes = (
-            set(existing[: len(existing) - len(existing.lstrip("@+%&~"))])
-            if existing
-            else set()
-        )
-        prefix = self._STATUS_PREFIXES[mode]
-        if adding:
-            prefixes.add(prefix)
-        else:
-            prefixes.discard(prefix)
+    def _format_event_time(self, event) -> tuple[str, datetime, bool]:
+        """Format an event timestamp using IRCv3 ``server-time`` if present."""
+        dt, from_server = self._parse_server_time(event)
+        return self._format_datetime(dt), dt, from_server
 
-        if existing is not None:
-            users.remove(existing)
-        ordered_prefixes = "".join(
-            candidate
-            for candidate in self._STATUS_PREFIX_ORDER
-            if candidate in prefixes
-        )
-        users.add(ordered_prefixes + base_nickname)
+    def _is_live_echo(self, event_dt: datetime, from_server: bool) -> bool:
+        """Return True when a self-authored message is a live echo vs playback."""
+        if not self.supports_echo_message:
+            return False
+        if not from_server:
+            return True
+        now = datetime.now().astimezone()
+        target_dt = event_dt.astimezone() if event_dt.tzinfo else event_dt.astimezone()
+        return abs((now - target_dt).total_seconds()) <= self.ECHO_WINDOW_SECONDS
 
     def _dispatcher(self, connection, event):
         if self._stopping:
             return
+        self._last_activity = time.monotonic()
+        self._ping_sent_at = None
         super()._dispatcher(connection, event)
 
     def start_event_loop(self):
@@ -152,6 +231,8 @@ class IRCApp(SimpleIRCClient):
 
         self._running = True
         self._stopping = False
+        self._intentional_stop = False
+        self._connection_lost_notified = False
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._irc_event_loop,
@@ -160,23 +241,80 @@ class IRCApp(SimpleIRCClient):
         )
         self._thread.start()
 
+    def _force_close_socket(self) -> None:
+        """Close any underlying socket so dead or half-open connections die cleanly."""
+        connection = getattr(self, "connection", None)
+        if connection is None:
+            return
+
+        try:
+            if hasattr(connection, "connected"):
+                delattr(connection, "connected")
+        except Exception:
+            pass
+
+        sock = getattr(connection, "socket", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+            try:
+                delattr(connection, "socket")
+            except Exception:
+                pass
+
     def _disconnect_connection(self) -> None:
-        """Send IRC QUIT and close the socket from the owning thread."""
+        """Send IRC QUIT when possible and ensure the socket is closed completely."""
         try:
             if self.connection.is_connected():
                 self.connection.disconnect("Textchat exiting")
         except Exception:
             pass
+        finally:
+            self._force_close_socket()
+
+    def _notify_connection_lost(self, reason: str) -> None:
+        """Notify the UI once when an active connection drops unexpectedly."""
+        if self._intentional_stop or self._connection_lost_notified:
+            return
+        self._connection_lost_notified = True
+        handler = getattr(self.app, "handle_connection_lost", None)
+        if callable(handler):
+            handler(reason)
 
     def _irc_event_loop(self):
+        lost_reason: str | None = None
         try:
             self.start()
+        except ssl.SSLCertVerificationError as exc:
+            detail = getattr(exc, "verify_message", None) or str(exc)
+            lost_reason = (
+                f"TLS certificate verification failed ({detail}). "
+                "For self-signed certificates, uncheck 'Verify TLS certificate' "
+                "in Settings."
+            )
+        except Exception as exc:
+            lost_reason = str(exc) or "Connection lost"
         finally:
             self._running = False
-            self._disconnect_connection()
+            self._stopping = True
+            if self._welcome_timer is not None:
+                self._welcome_timer.cancel()
+                self._welcome_timer = None
+            if self._intentional_stop:
+                self._disconnect_connection()
+            else:
+                self._force_close_socket()
+                self._notify_connection_lost(lost_reason or "Connection lost")
 
     def stop(self):
         """Signal the IRC loop to quit, disconnect cleanly, and wait briefly."""
+        self._intentional_stop = True
         if self._stopping:
             return
 
@@ -195,6 +333,24 @@ class IRCApp(SimpleIRCClient):
 
         self._disconnect_connection()
 
+    def _check_keepalive(self) -> None:
+        """Detect silent/half-open connections with IRC PING/PONG timeouts."""
+        if (
+            not self._running
+            or self._stop_event.is_set()
+            or self.ping_interval <= 0
+            or not self.connection.is_connected()
+        ):
+            return
+
+        now = time.monotonic()
+        if self._ping_sent_at is None:
+            if now - self._last_activity >= self.ping_interval:
+                self.connection.ping("textchat-keepalive")
+                self._ping_sent_at = now
+        elif now - self._ping_sent_at >= self.ping_timeout:
+            raise ConnectionError("Connection timed out")
+
     def start(self):
         # Normal IRC: username is the nickname.
         # ZNC: username becomes "znc-user/network".
@@ -212,14 +368,18 @@ class IRCApp(SimpleIRCClient):
         }
 
         # TLS is independent of SASL and port number.
-        if self.use_tls:
-            context = ssl.create_default_context()
-            options["connect_factory"] = irc.connection.Factory(
-                wrapper=functools.partial(
-                    context.wrap_socket,
+        def connect_wrapper(sock):
+            if self.connect_timeout is not None:
+                sock.settimeout(self.connect_timeout)
+            if self.use_tls:
+                context = _create_tls_context(verify_tls=self.verify_tls)
+                return context.wrap_socket(
+                    sock,
                     server_hostname=self.server_name,
                 )
-            )
+            return sock
+
+        options["connect_factory"] = irc.connection.Factory(wrapper=connect_wrapper)
 
         # Leave this false for ordinary ZNC PASS authentication.
         # When enabled, python-irc uses the password for SASL instead of PASS.
@@ -227,8 +387,15 @@ class IRCApp(SimpleIRCClient):
             options["sasl_login"] = username
 
         self.connect(**options)
+        sock = getattr(self.connection, "socket", None)
+        if sock is not None:
+            sock.settimeout(None)
+
+        self._last_activity = time.monotonic()
+        self._ping_sent_at = None
         while self._running and not self._stop_event.is_set():
             self.reactor.process_once(timeout=0.1)
+            self._check_keepalive()
 
     def _schedule_connected_notice(self) -> None:
         """Notify the UI shortly after welcome without blocking the reactor."""
@@ -244,341 +411,120 @@ class IRCApp(SimpleIRCClient):
         self._welcome_timer = timer
         timer.start()
 
-    def on_welcome(self, connection, event):
-        candidates = (
-            getattr(event, "target", None),
-            connection.get_nickname(),
+    def _is_event_ignored(self, event) -> bool:
+        """Return True when *event*'s sender matches an active ignore mask."""
+        source = getattr(event, "source", None)
+        nick = getattr(source, "nick", None) if source else None
+        if not nick or self._nickname_key(nick) == self._nickname_key(self.nickname):
+            return False
+        masks = tuple(getattr(self.app, "ignore_masks", ()) or ()) + tuple(
+            getattr(self, "ignore_masks", ()) or ()
         )
-        for candidate in candidates:
-            if candidate and not any(char.isspace() for char in candidate):
-                self.nickname = candidate
-                break
-        else:
-            welcome = connection.get_nickname() or ""
-            if welcome.startswith("Welcome to "):
-                self.nickname = welcome.rsplit(maxsplit=1)[-1]
-
-        for channel in self.channels:
-            connection.join(channel)
-
-        self._schedule_connected_notice()
-
-    async def _intercept_kick(self, message):
-        command, _, rest = message.partition(" ")
-        if command != "/kick":
+        if not masks:
             return False
-
-        parts = rest.split(maxsplit=2)
-        if len(parts) < 2:
-            self.app.notify("Usage: /kick <channel> <nickname> [reason]")
-            return True
-
-        channel, nickname = parts[:2]
-        reason = parts[2] if len(parts) == 3 else ""
-        self.connection.kick(channel, nickname.lstrip("@+%&~"), reason)
-        return True
-
-    async def _intercept_invite(self, message):
-        command, _, rest = message.partition(" ")
-        if command != "/invite":
-            return False
-
-        parts = rest.split()
-        if len(parts) != 2:
-            self.app.notify("Usage: /invite <nickname> <channel>")
-            return True
-
-        nickname, channel = parts
-        nickname = nickname.lstrip("@+%&~")
-        if not nickname or not channel or channel[0] not in "#&!+":
-            self.app.notify("Usage: /invite <nickname> <channel>")
-            return True
-
-        self.connection.invite(nickname, channel)
-        return True
-
-    async def _intercept_nick(self, message):
-        command, _, new_nick = message.partition(" ")
-        if command != "/nick":
-            return False
-
-        if not new_nick.strip():
-            self.app.notify("Usage: /nick <new_nickname>")
-            return True
-
-        self.connection.nick(new_nick.strip())
-        return True
-
-    async def join_channel(self, channel: str) -> bool:
-        """Join *channel*, persist it to the active profile, and open its tab."""
-        channel = channel.strip()
-        if not channel:
-            return False
-
-        if any(existing.casefold() == channel.casefold() for existing in self.channels):
-            self.app.notify(f"Already in {channel}!")
-            return False
-
-        self.connection.join(channel)
-        self.channels.append(channel)
-
-        channel_ops = ChannelOperations()
-        await channel_ops.add_channel_to_list(
-            channel,
-            self.app.active_server_id,
-        )
-        await self.app._ensure_channel_tab(channel)
-        return True
-
-    async def _intercept_join(self, message):
-        if message.startswith("/join"):
-            parts = message.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                self.app.notify("Usage: /join <channel>")
-                return True
-
-            await self.join_channel(parts[1].split()[0])
-            return True
-
-        return False
-
-    def request_whois(self, nickname):
-        """Request WHOIS data and retain the response until it is complete."""
-        nickname = nickname.lstrip("@+%&~")
-        if not nickname:
-            return
-
-        self._whois_requests[nickname.casefold()] = WhoisInfo(nickname=nickname)
-        self.connection.whois(nickname)
-
-    def _whois_info(self, event):
-        if not event.arguments:
-            return None
-
-        return self._whois_requests.get(event.arguments[0].casefold())
-
-    def on_whoisuser(self, connection, event):
-        # RPL_WHOISUSER: <nick> <username> <host> * :<real name>
-        info = self._whois_info(event)
-        if info is not None and len(event.arguments) >= 5:
-            info.username = event.arguments[1]
-            info.hostname = event.arguments[2]
-            info.realname = event.arguments[4]
-
-    def on_whoisserver(self, connection, event):
-        # RPL_WHOISSERVER: <nick> <server> :<server description>
-        info = self._whois_info(event)
-        if info is not None and len(event.arguments) >= 3:
-            info.server = event.arguments[1]
-            info.server_info = event.arguments[2]
-
-    def on_whoischannels(self, connection, event):
-        info = self._whois_info(event)
-        if info is not None and len(event.arguments) >= 2:
-            info.channels = event.arguments[1].split()
-
-    def on_whoisidle(self, connection, event):
-        info = self._whois_info(event)
-        if info is not None and len(event.arguments) >= 2:
-            try:
-                info.idle_seconds = int(event.arguments[1])
-            except ValueError:
-                pass
-
-    def on_whoisaccount(self, connection, event):
-        info = self._whois_info(event)
-        if info is not None and len(event.arguments) >= 2:
-            info.account = event.arguments[1]
-
-    def on_nosuchnick(self, connection, event):
-        info = self._whois_info(event)
-        if info is None:
-            if event.arguments:
-                target = event.arguments[0]
-                detail = (
-                    event.arguments[-1]
-                    if len(event.arguments) > 1
-                    else "No such nick/channel"
-                )
-                self.app.notify(f"{target}: {detail}", severity="warning")
-            return
-
-        info.error = event.arguments[-1] if len(event.arguments) > 1 else "No such nick"
-        self._whois_requests.pop(info.nickname.casefold(), None)
-        self.app.handle_whois_result(info)
-
-    def on_inviting(self, connection, event):
-        """Confirm an outgoing channel invitation returned by RPL_INVITING."""
-        if len(event.arguments) < 2:
-            return
-
-        nickname, channel = event.arguments[:2]
-        self.app.handle_invite_sent(channel, nickname)
-
-    def on_invite(self, connection, event):
-        """Notify the UI when another user invites us to a channel."""
-        if not event.arguments:
-            return
-
-        inviter = event.source.nick if event.source else "Server"
-        channel = event.arguments[0]
-        self.app.handle_incoming_invite(channel, inviter)
-
-    def _notify_channel_error(self, event, default_message: str) -> None:
-        if not event.arguments:
-            self.app.notify(default_message, severity="warning")
-            return
-
-        detail = event.arguments[-1] if len(event.arguments) > 1 else default_message
-        self.app.notify(f"{event.arguments[0]}: {detail}", severity="warning")
-
-    def on_useronchannel(self, connection, event):
-        """Notify when an /invite target is already in the channel."""
-        self._notify_channel_error(event, "User is already on channel")
-
-    def on_inviteonlychan(self, connection, event):
-        """Notify when joining a channel requires an invitation."""
-        self._notify_channel_error(event, "Cannot join channel (+i)")
-
-    def on_chanoprivsneeded(self, connection, event):
-        """Notify when a channel action requires operator privileges."""
-        self._notify_channel_error(event, "You're not a channel operator")
-
-    def on_endofwhois(self, connection, event):
-        info = self._whois_info(event)
-        if info is None:
-            return
-
-        self._whois_requests.pop(info.nickname.casefold(), None)
-        self.app.handle_whois_result(info)
-
-    async def _intercept_whois(self, message):
-        command, _, nickname = message.partition(" ")
-        if command != "/whois":
-            return False
-
-        if not nickname.strip():
-            self.app.notify("Usage: /whois <nickname>")
-            return True
-
-        self.request_whois(nickname.strip())
-        return True
-
-    async def _intercept_msg(self, message):
-        """Send a direct message from ``/msg <nickname> <message>``."""
-        command, _, rest = message.partition(" ")
-        if command != "/msg":
-            return False
-
-        nickname, separator, private_message = rest.strip().partition(" ")
-        nickname = nickname.lstrip("@+%&~")
-        private_message = private_message.lstrip()
-        if not nickname or not separator or not private_message:
-            self.app.notify("Usage: /msg <nickname> <message>")
-            return True
-
-        self.connection.privmsg(nickname, private_message)
-        await self.app.display_sent_private_message(nickname, private_message)
-        return True
-
-    def send_private_message(self, target, message):
-        self.connection.privmsg(target, message)
-
-    async def _intercept_part(self, message):
-        command, _, channel = message.partition(" ")
-        if command != "/part":
-            return False
-
-        if not channel.strip():
-            self.app.notify("Usage: /part <channel>")
-            return True
-
-        await self.part_channel(channel.strip().split(maxsplit=1)[0])
-        return True
-
-    async def part_channel(self, channel):
-        """Part a channel whether it originated locally or through ZNC."""
-        channel_key = self._channel_key(channel)
-        self.connection.part(channel)
-        if channel in self.channels:
-            self.channels.remove(channel)
-
-        # Do this before the server's PART reply arrives. Otherwise the reply
-        # can publish the cached member list and recreate the removed node.
-        self.channel_users.pop(channel_key, None)
-        self.channel_names.pop(channel_key, None)
-        self._names_in_progress.discard(channel_key)
-
-        channel_ops = ChannelOperations()
-        await channel_ops.delete_channel(channel, self.app.active_server_id)
-        await self.app._close_channel_tab(channel)
-        self.app.remove_from_tree(channel)
+        user = getattr(source, "user", None)
+        host = getattr(source, "host", None)
+        return any(match_ignore_mask(mask, nick, user, host) for mask in masks)
 
     def on_pubmsg(self, connection, event):
+        if self._is_event_ignored(event):
+            return
         sender = event.source.nick
         message = event.arguments[0]
         channel = event.target
-        now = datetime.now()
+        timestamp, event_dt, from_server = self._format_event_time(event)
+        is_self = self._nickname_key(sender) == self._nickname_key(self.nickname)
 
-        if now.minute <= 9:
+        if is_self:
             self.app.handle_irc_message(
-                f"{now.hour}:0{now.minute}",
+                timestamp,
                 channel,
                 sender,
                 message,
                 classes=None,
+                mark_unread=False,
+                scroll_to_end=self._is_live_echo(event_dt, from_server),
+                allow_highlight=False,
             )
-        else:
-            self.app.handle_irc_message(
-                f"{now.hour}:{now.minute}",
-                channel,
-                sender,
-                message,
-                classes=None,
-            )
+            return
+
+        self.app.handle_irc_message(
+            timestamp,
+            channel,
+            sender,
+            message,
+            classes=None,
+        )
 
     def _handle_private_message(self, event):
         """Route a direct message or NOTICE to its private-message tab."""
+        if self._is_event_ignored(event):
+            return
         message = event.arguments[0]
         user = event.source.nick
-        now = datetime.now()
+        timestamp, event_dt, from_server = self._format_event_time(event)
+        is_self = self._nickname_key(user) == self._nickname_key(self.nickname)
 
-        if now.minute <= 9:
+        if is_self:
+            peer = event.target or user
             self.app.handle_private_message(
-                f"{now.hour}:0{now.minute}",
+                timestamp,
                 user,
                 message,
                 classes=None,
+                tab_target=peer,
+                is_self=True,
+                scroll_to_end=self._is_live_echo(event_dt, from_server),
             )
-        else:
-            self.app.handle_private_message(
-                f"{now.hour}:{now.minute}",
-                user,
-                message,
-                classes=None,
-            )
+            return
+
+        self.app.handle_private_message(
+            timestamp,
+            user,
+            message,
+            classes=None,
+        )
 
     def on_privmsg(self, connection, event):
         self._handle_private_message(event)
 
-    def on_privnotice(self, connection, event):
-        """Show service replies, which IRC servers commonly send as NOTICEs."""
-        self._handle_private_message(event)
-
     def on_action(self, connection, event):
         """Display CTCP ACTION messages (the IRC representation of /me)."""
+        if self._is_event_ignored(event):
+            return
         sender = event.source.nick
         action = event.arguments[0]
         target = event.target
-        now = datetime.now()
-        timestamp = f"{now.hour}:{now.minute:02d}"
+        timestamp, event_dt, from_server = self._format_event_time(event)
+        is_self = self._nickname_key(sender) == self._nickname_key(self.nickname)
 
         if target and target[0] in "#&!+":
-            self.app.handle_irc_action(
+            if is_self:
+                self.app.handle_irc_action(
+                    timestamp,
+                    target,
+                    sender,
+                    action,
+                    mark_unread=False,
+                    scroll_to_end=self._is_live_echo(event_dt, from_server),
+                    allow_highlight=False,
+                )
+            else:
+                self.app.handle_irc_action(
+                    timestamp,
+                    target,
+                    sender,
+                    action,
+                )
+        elif is_self:
+            peer = target or sender
+            self.app.handle_private_action(
                 timestamp,
-                target,
                 sender,
                 action,
+                tab_target=peer,
+                is_self=True,
+                scroll_to_end=self._is_live_echo(event_dt, from_server),
             )
         else:
             self.app.handle_private_action(
@@ -587,242 +533,92 @@ class IRCApp(SimpleIRCClient):
                 action,
             )
 
-    def on_mode(self, connection, event):
-        """Log channel MODE changes and keep privilege prefixes in sync."""
-        channel = event.target
-        if not channel or channel[0] not in "#&!+" or not event.arguments:
+    def on_ctcp(self, connection, event):
+        """Respond to standard CTCP queries (VERSION/PING/TIME) and log them."""
+        arguments = getattr(event, "arguments", None) or []
+        if not arguments:
+            return
+        ctcp_cmd = arguments[0].upper()
+        if ctcp_cmd == "ACTION":
+            return
+        if self._is_event_ignored(event):
             return
 
-        mode_string, *parameters = event.arguments
-        adding = True
-        parameter_index = 0
-        roster_changed = False
+        sender = (
+            event.source.nick if getattr(event, "source", None) else self.server_name
+        )
+        param = arguments[1] if len(arguments) > 1 else ""
+        if ctcp_cmd == "VERSION":
+            self.connection.ctcp_reply(sender, "VERSION TextChat IRC client")
+        elif ctcp_cmd == "PING":
+            self.connection.ctcp_reply(sender, f"PING {param}".strip())
+        elif ctcp_cmd == "TIME":
+            now_str = datetime.now().astimezone().strftime("%a %b %d %H:%M:%S %Y %Z")
+            self.connection.ctcp_reply(sender, f"TIME {now_str}")
 
-        for mode in mode_string:
-            if mode == "+":
-                adding = True
-                continue
-            if mode == "-":
-                adding = False
-                continue
-
-            takes_argument = mode in self._MODES_WITH_ARGUMENT or (
-                adding and mode in self._MODES_WITH_ARGUMENT_WHEN_SET
-            )
-            parameter = None
-            if takes_argument and parameter_index < len(parameters):
-                parameter = parameters[parameter_index]
-                parameter_index += 1
-
-            if mode in self._STATUS_PREFIXES and parameter:
-                self._update_user_status(channel, parameter, mode, adding)
-                roster_changed = True
-
-        channel_key = self._channel_key(channel)
-        self.channel_names.setdefault(channel_key, channel)
-        if roster_changed:
-            self._publish_channel_users(channel)
-
-        setter = event.source.nick if event.source and event.source.nick else "Server"
-        details = " ".join(event.arguments)
-        self.app.handle_irc_message(
-            datetime.now().strftime("%H:%M"),
-            channel,
-            setter,
-            f"sets mode {details}",
-            "italics",
-            mark_unread=False,
+        detail = f"CTCP {ctcp_cmd}" + (f" {param}" if param else "")
+        self._emit_server_status(
+            sender, detail, event, classes="italics", mark_unread=False
         )
 
-    def on_namreply(self, connection, event):
-        channel = event.arguments[1]
-        user_list = event.arguments[2].split()
-        channel_key = self._channel_key(channel)
-
-        self.app.ensure_channel_tab(channel)
-
-        # A NAMES response can be split across multiple replies. Reset only at
-        # the start of a response, then merge the following chunks.
-        if channel_key not in self._names_in_progress:
-            self.channel_users[channel_key] = set()
-            self.channel_names[channel_key] = channel
-            self._names_in_progress.add(channel_key)
-
-        self.channel_users[channel_key].update(user_list)
-
-    def on_endofnames(self, connection, event):
-        for argument in event.arguments:
-            if argument and argument[0] in "#&!+":
-                channel_key = self._channel_key(argument)
-                self._names_in_progress.discard(channel_key)
-                self._publish_channel_users(argument)
-                break
-
-    def on_join(self, connection, event):
-        sender = event.source.nick
-
-        try:
-            message = event.arguments[0]
-        except IndexError:
-            message = "has joined"
-
-        channel = event.target
-        channel_key = self._channel_key(channel)
-        now = datetime.now()
-        classes = "italics"
-
-        self.app.ensure_channel_tab(channel)
-
-        self.channel_names[channel_key] = channel
-        self.channel_users.setdefault(channel_key, set()).add(sender)
-        self._publish_channel_users(channel)
-
-        if now.minute <= 9 and self.nickname != sender:
-            self.app.handle_irc_message(
-                f"{now.hour}:0{now.minute}",
-                channel,
-                sender,
-                message,
-                classes,
-                mark_unread=False,
-            )
-        elif self.nickname != sender:
-            self.app.handle_irc_message(
-                f"{now.hour}:{now.minute}",
-                channel,
-                sender,
-                message,
-                classes,
-                mark_unread=False,
-            )
-
-    def on_part(self, connection, event):
-        nickname = event.source.nick
-        if self._nickname_key(nickname) == self._nickname_key(self.nickname):
+    def on_ctcpreply(self, connection, event):
+        """Log incoming CTCP replies (e.g. VERSION or PING responses)."""
+        if self._is_event_ignored(event):
             return
-
-        reason = event.arguments[0] if event.arguments else ""
-        message = "has left"
-        if reason:
-            message += f" — {reason}"
-
-        self._remove_user_from_channel(event.target, nickname)
-        self.app.handle_irc_message(
-            datetime.now().strftime("%H:%M"),
-            event.target,
-            nickname,
-            message,
-            "italics",
-            mark_unread=False,
+        arguments = getattr(event, "arguments", None) or []
+        if not arguments:
+            return
+        sender = (
+            event.source.nick if getattr(event, "source", None) else self.server_name
         )
-
-    def on_currenttopic(self, connection, event):
-        """Receive the topic sent by the server after joining a channel."""
-        if len(event.arguments) >= 2:
-            channel, topic = event.arguments[:2]
-            self.app.update_channel_topic(channel, topic)
-
-    def on_notopic(self, connection, event):
-        """Record that a joined channel has no topic."""
-        if event.arguments:
-            self.app.update_channel_topic(event.arguments[0], "")
-
-    def on_topic(self, connection, event):
-        """Receive a topic change announced by a channel member."""
-        if event.target and event.arguments:
-            self.app.update_channel_topic(event.target, event.arguments[0])
-
-    def on_nick(self, connection, event):
-        old_nickname = event.source.nick
-        new_nickname = event.target
-
-        if not old_nickname or not new_nickname:
-            return
-
-        for channel_key, users in tuple(self.channel_users.items()):
-            renamed = set()
-            changed = False
-
-            for member in users:
-                if self._nickname_key(member) == self._nickname_key(old_nickname):
-                    # Keep status prefixes such as @, +, %, and ~.
-                    prefix_length = len(member) - len(member.lstrip("@+%&~"))
-                    renamed.add(member[:prefix_length] + new_nickname)
-                    changed = True
-                else:
-                    renamed.add(member)
-
-            if not changed:
-                continue
-
-            self.channel_users[channel_key] = renamed
-            channel = self.channel_names[channel_key]
-            self._publish_channel_users(channel)
-
-            self.app.handle_irc_message(
-                datetime.now().strftime("%H:%M"),
-                channel,
-                old_nickname,
-                f"is now known as {new_nickname}",
-                "italics",
-                mark_unread=False,
-            )
-
-        # Keep Textchat's locally stored nickname current if this was us.
-        if self._nickname_key(old_nickname) == self._nickname_key(self.nickname):
-            self.nickname = new_nickname
-
-    def on_kick(self, connection, event):
-        """Show a kick in the channel and update its member list."""
-        if not event.arguments:
-            return
-
-        nickname = event.arguments[0]
-        reason = event.arguments[1] if len(event.arguments) > 1 else ""
-        kicker = event.source.nick if event.source else "Server"
-        message = f"was kicked by {kicker}"
-        if reason:
-            message += f" — {reason}"
-        message += f" ({event.target})"
-
-        self._remove_user_from_channel(event.target, nickname)
-        self.app.handle_irc_message(
-            datetime.now().strftime("%H:%M"),
-            event.target,
-            nickname,
-            message,
-            "italics",
+        ctcp_cmd = arguments[0].upper()
+        param = " ".join(arguments[1:]).strip()
+        detail = (
+            f"CTCP {ctcp_cmd} reply: {param}" if param else f"CTCP {ctcp_cmd} reply"
         )
-        if self._nickname_key(nickname) == self._nickname_key(self.nickname):
-            self.app.handle_local_kick(event.target, kicker, reason)
-
-    def on_quit(self, connection, event):
-        nickname = event.source.nick
-        if self._nickname_key(nickname) == self._nickname_key(self.nickname):
-            return
-
-        reason = event.arguments[0] if event.arguments else ""
-        message = "has quit"
-        if reason:
-            message += f" — {reason}"
-
-        for channel_key, channel in tuple(self.channel_names.items()):
-            users = self.channel_users.get(channel_key, set())
-            if not any(
-                self._nickname_key(user) == self._nickname_key(nickname)
-                for user in users
-            ):
-                continue
-
-            self._remove_user_from_channel(channel, nickname)
-            self.app.handle_irc_message(
-                datetime.now().strftime("%H:%M"),
-                channel,
-                nickname,
-                message,
-                "italics",
-                mark_unread=False,
-            )
+        self._emit_server_status(
+            sender, detail, event, classes="italics", mark_unread=True
+        )
 
     def on_disconnect(self, connection, event):
-        self.stop()
+        """Kill any remaining socket state and notify the UI on unexpected drops."""
+        self._stopping = True
+        self._running = False
+        self._list_browser_active = False
+        self._stop_event.set()
+        if self._welcome_timer is not None:
+            self._welcome_timer.cancel()
+            self._welcome_timer = None
+        self._force_close_socket()
+        reason = (
+            event.arguments[0]
+            if getattr(event, "arguments", None) and event.arguments[0]
+            else "Connection lost"
+        )
+        self._notify_connection_lost(reason)
+
+
+def _bind_irc_handlers() -> None:
+    """Attach MOTD/server-info and numeric error handlers onto IRCApp."""
+    for event_name in INFO_NUMERIC_EVENTS:
+        handler_name = f"on_{event_name}"
+        if hasattr(IRCApp, handler_name):
+            continue
+
+        def info_handler(self, connection, event):
+            self._handle_server_info(event)
+
+        setattr(IRCApp, handler_name, info_handler)
+
+    for event_name, default_message in ERROR_NUMERIC_DEFAULTS.items():
+        handler_name = f"on_{event_name}"
+        if hasattr(IRCApp, handler_name):
+            continue
+
+        def error_handler(self, connection, event, _default=default_message):
+            self._handle_numeric_error(event, _default)
+
+        setattr(IRCApp, handler_name, error_handler)
+
+
+_bind_irc_handlers()

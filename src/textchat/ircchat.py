@@ -1,33 +1,35 @@
 import asyncio
-import hashlib
-import re
 import sys
+import threading
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
 from irc.client import ServerNotConnectedError
-from rich.style import Style
-from rich.text import Text
-from textchat.client import IRCApp
+from textchat.client import IRCApp  # noqa: F401 - kept for test monkeypatching
 from textchat.client import WhoisInfo
+from textchat.commands.dispatcher import SlashCommandMixin
 from textchat.db.base import create_table
 from textchat.db.db import ChannelOperations
 from textchat.notifications import request_desktop_notification_permission
 from textchat.notifications import send_desktop_notification
+from textchat.screens.channel_list import ChannelListScreen
 from textchat.screens.invited import InvitedScreen
 from textchat.screens.irc import IRCScreen
 from textchat.screens.kicked import KickedScreen
-from textchat.screens.networks import NetworkPickerScreen
 from textchat.screens.quit import QuitScreen
 from textchat.screens.settings import SettingsScreen
 from textchat.screens.whois import WhoisScreen
-from textchat.utils.channels import load_channels
+from textchat.ui.connection import ConnectionLifecycleMixin
+from textchat.ui.search import ChannelSearchMixin
+from textchat.ui.tabs_and_sidebar import TabsAndSidebarMixin
+from textchat.utils.channels import load_channels  # noqa: F401 - kept for patching
 from textchat.utils.chatlog import ChatLogger
 from textchat.utils.clipboard import copy_to_system_clipboard
 from textchat.utils.clipboard import read_from_system_clipboard
-from textchat.utils.nickcomplete import NickCompletion
+from textchat.utils.irc_formatting import MessageFormattingMixin
+from textchat.utils.irc_message import strip_status_prefixes
 from textchat.widgets.channeltree import ChannelTree
-from textchat.widgets.chatmessage import ChatMessage
 from textchat.widgets.input import ChatInput
 from textchat.widgets.usertree import UserTree
 from textual import on
@@ -35,186 +37,35 @@ from textual import work
 from textual.app import App
 from textual.binding import Binding
 from textual.css.query import NoMatches
-from textual.widgets import Label
-from textual.widgets import Static
+from textual.widgets import Button
+from textual.widgets import Input
 from textual.widgets import TabbedContent
 from textual.widgets import TabPane
 from textual.widgets._content_switcher import ContentSwitcher
-from textual.widgets._tabbed_content import ContentTabs
 from textual.worker import get_current_worker
 
 
-class TextChat(App):
+class TextChat(
+    MessageFormattingMixin,
+    TabsAndSidebarMixin,
+    SlashCommandMixin,
+    ChannelSearchMixin,
+    ConnectionLifecycleMixin,
+    App,
+):
+    """Main Textual IRC application composed from modular UI and IRC mixins."""
+
     # Resolve beside this module so running from the repository and from an
     # installed package use the same responsive stylesheet.
     CSS_PATH = Path(__file__).with_name("irc.tcss")
-    URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
-    MESSAGE_PREFIX_PATTERN = re.compile(
-        r"^(?P<time>\d{1,2}:\d{2}) <(?P<nickname>[^>]+)> "
-    )
-    IRC_COLOR_PATTERN = re.compile(
-        r"(?P<foreground>\d{1,2})(?:,(?P<background>\d{1,2}))?"
-    )
-    IRC_COLORS = (
-        "#ffffff",  # white
-        "#000000",  # black
-        "#00007f",  # blue
-        "#009300",  # green
-        "#ff0000",  # red
-        "#7f0000",  # brown
-        "#9c009c",  # purple
-        "#fc7f00",  # orange
-        "#ffff00",  # yellow
-        "#00fc00",  # light green
-        "#009393",  # cyan
-        "#00ffff",  # light cyan
-        "#0000fc",  # light blue
-        "#ff00ff",  # pink
-        "#7f7f7f",  # grey
-        "#d2d2d2",  # light grey
-    )
-    IRC_EXTENDED_COLORS = (
-        "#470000",
-        "#472100",
-        "#474700",
-        "#324700",
-        "#004700",
-        "#00472c",
-        "#004747",
-        "#002747",
-        "#000047",
-        "#2e0047",
-        "#470047",
-        "#47002a",
-        "#740000",
-        "#743a00",
-        "#747400",
-        "#517400",
-        "#007400",
-        "#007449",
-        "#007474",
-        "#004074",
-        "#000074",
-        "#4b0074",
-        "#740074",
-        "#740045",
-        "#b50000",
-        "#b56300",
-        "#b5b500",
-        "#7db500",
-        "#00b500",
-        "#00b571",
-        "#00b5b5",
-        "#0063b5",
-        "#0000b5",
-        "#7500b5",
-        "#b500b5",
-        "#b5006b",
-        "#ff0000",
-        "#ff8c00",
-        "#ffff00",
-        "#b2ff00",
-        "#00ff00",
-        "#00ffa0",
-        "#00ffff",
-        "#008cff",
-        "#0000ff",
-        "#a500ff",
-        "#ff00ff",
-        "#ff0098",
-        "#ff5959",
-        "#ffb459",
-        "#ffff71",
-        "#cfff60",
-        "#6fff6f",
-        "#65ffc9",
-        "#6dffff",
-        "#59b4ff",
-        "#5959ff",
-        "#c459ff",
-        "#ff66ff",
-        "#ff59bc",
-        "#ff9c9c",
-        "#ffd39c",
-        "#ffff9c",
-        "#e2ff9c",
-        "#9cff9c",
-        "#9cffdb",
-        "#9cffff",
-        "#9cd3ff",
-        "#9c9cff",
-        "#dc9cff",
-        "#ff9cff",
-        "#ff94d3",
-        "#000000",
-        "#131313",
-        "#282828",
-        "#363636",
-        "#4d4d4d",
-        "#656565",
-        "#818181",
-        "#9f9f9f",
-        "#bcbcbc",
-        "#e2e2e2",
-        "#ffffff",
-    )
-    NICK_COLORS = (
-        "#d14f4f",
-        "#f54d36",
-        "#f5815d",
-        "#d1692e",
-        "#f5a65d",
-        "#f5a836",
-        "#d1ad4f",
-        "#f5d636",
-        "#f5ef5d",
-        "#c4d12e",
-        "#d6f55d",
-        "#b8f536",
-        "#98d14f",
-        "#8af536",
-        "#8ef55d",
-        "#4fd12e",
-        "#69f55d",
-        "#36f53d",
-        "#4fd164",
-        "#36f56b",
-        "#5df59a",
-        "#2ed183",
-        "#5df5be",
-        "#36f5c7",
-        "#4fd1c2",
-        "#36f5f5",
-        "#5de3f5",
-        "#2eaad1",
-        "#5dbef5",
-        "#3699f5",
-        "#4f83d1",
-        "#366bf5",
-        "#5d75f5",
-        "#2e35d1",
-        "#695df5",
-        "#5c36f5",
-        "#794fd1",
-        "#8a36f5",
-        "#b25df5",
-        "#9d2ed1",
-        "#d65df5",
-        "#e636f5",
-        "#d14fcc",
-        "#f536d6",
-        "#f55dca",
-        "#d12e90",
-        "#f55da6",
-        "#f5367b",
-        "#d14f6f",
-        "#f5364d",
-    )
+    SERVER_STATUS_TAB_ID = "server-status"
+    SERVER_STATUS_TAB_NAME = "Status"
+    DEFAULT_SCROLLBACK_MESSAGES = 1000
+    MAX_SCROLLBACK_MESSAGES = DEFAULT_SCROLLBACK_MESSAGES
     SCREENS = {
         "irc": IRCScreen,
         "settings": SettingsScreen,
     }
-
     BINDINGS = [
         ("ctrl+h", "return_home", "Home"),
         ("ctrl+s", "open_settings", "Settings"),
@@ -222,9 +73,21 @@ class TextChat(App):
         Binding("ctrl+q", "request_quit", "Quit", priority=True),
         ("ctrl+shift+left", "move_tab_left", "Move tab left"),
         ("ctrl+shift+right", "move_tab_right", "Move tab right"),
+        Binding("ctrl+tab", "next_tab", "Next tab", show=False),
+        Binding("ctrl+shift+tab", "previous_tab", "Previous tab", show=False),
+        Binding("ctrl+pagedown", "next_tab", "Next tab", show=False),
+        Binding("ctrl+pageup", "previous_tab", "Previous tab", show=False),
+        Binding("alt+right", "next_tab", "Next tab", show=False),
+        Binding("alt+left", "previous_tab", "Previous tab", show=False),
+        Binding("alt+u", "jump_to_unread", "Unread tab"),
+        *(
+            Binding(f"alt+{index}", f"switch_tab({index})", f"Tab {index}", show=False)
+            for index in range(1, 10)
+        ),
+        Binding("ctrl+f", "open_search", "Search", priority=True),
+        Binding("escape", "close_search", "Close search", show=False),
         Binding("ctrl+shift+c", "screen.copy_text", "Copy selected text", show=False),
     ]
-
     MODES = {
         "irc": IRCScreen,
         "settings": SettingsScreen,
@@ -244,13 +107,55 @@ class TextChat(App):
         super().copy_to_clipboard(text)
         copy_to_system_clipboard(text)
 
+    async def _load_setting_or_default(self, attr: str, loader, default) -> None:
+        if hasattr(self, attr):
+            return
+        try:
+            setattr(self, attr, await loader())
+        except Exception:
+            setattr(self, attr, default)
+
     async def on_mount(self) -> None:
         await create_table()
         self.request_macos_notification_permission()
         self.channel_ops = ChannelOperations()
         self.spellcheck_settings = await self.channel_ops.get_spellcheck_settings()
         self.sidebar_color = await self.channel_ops.get_sidebar_color()
+        await self._load_setting_or_default(
+            "sort_users_by_role", self.channel_ops.get_sort_users_by_role, False
+        )
+        await self._load_setting_or_default(
+            "ignore_masks", self.channel_ops.get_ignore_list, []
+        )
+        await self._load_setting_or_default(
+            "spellcheck_dictionary", self.channel_ops.get_spellcheck_dictionary, []
+        )
+        await self._load_setting_or_default(
+            "notification_settings",
+            self.channel_ops.get_notification_settings,
+            {
+                "desktop_enabled": True,
+                "bell_enabled": False,
+                "highlight_words": [],
+            },
+        )
+        await self._load_setting_or_default(
+            "chat_behavior_settings",
+            self.channel_ops.get_chat_behavior_settings,
+            {
+                "hide_join_part_quit": False,
+                "timestamp_format": "%H:%M",
+                "log_backfill_lines": 0,
+            },
+        )
         self.logging_settings = await self.channel_ops.get_logging_settings()
+        if self.MAX_SCROLLBACK_MESSAGES == self.DEFAULT_SCROLLBACK_MESSAGES:
+            try:
+                self.MAX_SCROLLBACK_MESSAGES = (
+                    await self.channel_ops.get_scrollback_limit()
+                )
+            except Exception:
+                self.MAX_SCROLLBACK_MESSAGES = self.DEFAULT_SCROLLBACK_MESSAGES
         self.chat_logger = ChatLogger(
             enabled=self.logging_settings["enabled"],
             directory=self.logging_settings["directory"],
@@ -258,11 +163,11 @@ class TextChat(App):
         self.active_network_name = "default"
 
         self.channel_list = None
-        # IRC prefixes are per-channel: the same nick may be in one channel but
-        # not another. Keep the list that powers the sidebar and completion in
-        # the same channel-scoped structure.
+        # IRC prefixes are per-channel: keep roster structures channel-scoped.
         self.channel_users = {}
         self.channel_topics = {}
+        self.away_users = {}
+        self.user_accounts = {}
         self.node_list = {}
         self.selected_sidebar_channel = None
         self.tab_drafts = {}
@@ -270,18 +175,13 @@ class TextChat(App):
         self.unread_counts = {}
         self.notification_counts = {}
         self.active_server_id = None
+        self._last_active_pane_id = None
+        self.connection_lost = False
+        self._reconnecting = False
         self._reconnect_pending = False
-        self.action_list = [
-            "/join",
-            "/part",
-            "/msg",
-            "/whois",
-            "/close",
-            "/kick",
-            "/invite",
-            "/nick",
-            "/me",
-        ]
+        self._search_matches = []
+        self._search_index = -1
+        self.action_list = [command for command, _ in self.COMMAND_HELP]
         self.irc_screen = self.get_screen("irc", IRCScreen)
         self.apply_sidebar_color()
 
@@ -292,6 +192,26 @@ class TextChat(App):
 
         await self.show_network_picker()
 
+    async def add_spellcheck_word(self, word: str) -> list[str]:
+        """Add *word* to the persistent personal spell check dictionary."""
+        clean = word.strip()
+        current = list(getattr(self, "spellcheck_dictionary", []) or [])
+        if not clean:
+            return current
+        if any(item.casefold() == clean.casefold() for item in current):
+            return current
+        current.append(clean)
+        ops = getattr(self, "channel_ops", None)
+        if ops is not None and hasattr(ops, "save_spellcheck_dictionary"):
+            try:
+                saved = await ops.save_spellcheck_dictionary(current)
+                self.spellcheck_dictionary = saved
+                return saved
+            except Exception:
+                pass
+        self.spellcheck_dictionary = current
+        return current
+
     def apply_sidebar_color(self):
         """Apply the saved color to both live sidebar trees."""
         try:
@@ -300,6 +220,20 @@ class TextChat(App):
                 irc_screen.query_one(tree_type).styles.color = self.sidebar_color
         except NoMatches:
             # The settings screen can be displayed before the IRC screen mounts.
+            pass
+
+    def apply_user_list_sorting(self) -> None:
+        """Re-render the visible channel user roster using the updated sort mode."""
+        selected = getattr(self, "selected_sidebar_channel", None)
+        if not selected:
+            return
+        channel = selected
+        node = getattr(self, "node_list", {}).get(selected)
+        if node is not None and isinstance(node.data, dict):
+            channel = node.data.get("id", channel)
+        try:
+            self._render_user_sidebar(channel)
+        except NoMatches:
             pass
 
     def apply_logging_settings(self) -> None:
@@ -313,406 +247,143 @@ class TextChat(App):
             directory=settings["directory"],
         )
 
-    @on(ChatInput.Changed)
+    def apply_scrollback_limit(self) -> None:
+        """Immediately prune any open tabs exceeding the updated scrollback cap."""
+        try:
+            tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
+            switcher = tabbed_content.get_child_by_type(ContentSwitcher)
+        except NoMatches:
+            return
+
+        for pane in switcher.children:
+            if isinstance(pane, TabPane):
+                self._trim_scrollback(pane)
+
+    def get_channel_list(self):
+        if self.channel_list is None:
+            return None
+        return self.channel_list
+
+    def format_timestamp(self, dt: datetime | None = None) -> str:
+        """Format *dt* (or now) according to the configured timestamp format."""
+        target = dt or datetime.now()
+        fmt = getattr(self, "chat_behavior_settings", {}).get(
+            "timestamp_format", "%H:%M"
+        )
+        try:
+            rendered = target.strftime(fmt)
+            if fmt == "%H:%M":
+                return f"{target.hour}:{target.minute:02d}"
+            return rendered
+        except Exception:
+            return f"{target.hour}:{target.minute:02d}"
+
+    def _activate_tab_from_notification(self, tab_id: str) -> None:
+        """Switch to *tab_id* on the installed IRC screen without resetting tabs."""
+        try:
+            irc_screen = self.get_screen("irc", IRCScreen)
+            tabbed = irc_screen.query_one(TabbedContent)
+            tabbed.get_pane(tab_id)
+        except (NoMatches, KeyError):
+            return
+
+        if irc_screen in self.screen_stack:
+            while self.screen is not irc_screen and len(self.screen_stack) > 1:
+                self.pop_screen()
+        elif self.screen is not irc_screen:
+            self.push_screen("irc")
+
+        tabbed.active = tab_id
+        try:
+            irc_screen.query_one(ChatInput).focus()
+        except NoMatches:
+            pass
+
+    def _handle_notification_click(self, tab_id: str | None) -> None:
+        """Route a desktop notification click back onto Textual's UI loop."""
+        if not tab_id:
+            return
+        if threading.get_ident() == getattr(self, "_thread_id", None):
+            self.call_later(self._activate_tab_from_notification, tab_id)
+        else:
+            self.call_from_thread(self._activate_tab_from_notification, tab_id)
+
+    def _notify_tab(
+        self,
+        tab_id: str | None,
+        message: str,
+        title: str,
+    ) -> None:
+        """Record target *tab_id* and delegate to ``_notify(message, title)``."""
+        self._next_notify_tab_id = tab_id
+        try:
+            self._notify(message, title=title)
+        finally:
+            self._next_notify_tab_id = None
+
+    def _notify(self, message: str, title: str) -> None:
+        """Show Textual's notice plus optional terminal bell and desktop alert."""
+        self.notify(message, title=title)
+        settings = getattr(self, "notification_settings", None) or {}
+        if settings.get("bell_enabled", False):
+            bell = getattr(self, "bell", None)
+            if callable(bell):
+                bell()
+        if settings.get("desktop_enabled", True):
+            pending = getattr(self, "_pending_notification_tabs", None)
+            if pending is None:
+                pending = deque(maxlen=32)
+                self._pending_notification_tabs = pending
+            pending.append(getattr(self, "_next_notify_tab_id", None))
+            self.send_macos_notification(title, message)
+
+    @on(ChatInput.Changed, "#chat-input")
     def save_active_tab_draft(self, event: ChatInput.Changed) -> None:
         """Keep the current input text with its active channel or PM tab."""
+        if not isinstance(event.input, ChatInput):
+            return
         try:
             tabbed = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        except NoMatches:
-            # Textual can emit a final Changed event while the IRC screen is
-            # being removed during shutdown, after its tab container is gone.
+        except (NoMatches, KeyError):
             return
         pane = tabbed.active_pane
-
         if pane is not None and pane.id is not None:
             self.tab_drafts[pane.id] = event.value
 
-    async def action_move_tab_left(self) -> None:
-        await self._move_active_tab(-1)
+    @on(ChatInput.Submitted, "#chat-input")
+    async def send_message(self, event) -> None:
+        await self._handle_input_submission(event)
 
-    async def action_move_tab_right(self) -> None:
-        await self._move_active_tab(1)
-
-    async def _move_active_tab(self, direction: int) -> None:
-        tabbed = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        active_pane = tabbed.active_pane
-        if active_pane is None or active_pane.id is None:
-            return
-
-        switcher = tabbed.get_child_by_type(ContentSwitcher)
-        panes = [pane for pane in switcher.children if isinstance(pane, TabPane)]
-        index = panes.index(active_pane)
-        destination = index + direction
-
-        if not 0 <= destination < len(panes):
-            return
-
-        neighbor = panes[destination]
-        tabs = tabbed.get_child_by_type(ContentTabs)
-        tab_list = tabs.query_one("#tabs-list")
-
-        active_tab = tabbed.get_tab(active_pane)
-        neighbor_tab = tabbed.get_tab(neighbor)
-
-        if direction < 0:
-            tab_list.move_child(active_tab, before=neighbor_tab)
-            switcher.move_child(active_pane, before=neighbor)
-        else:
-            tab_list.move_child(active_tab, after=neighbor_tab)
-            switcher.move_child(active_pane, after=neighbor)
-
-        tabbed.active = active_pane.id
-
-    def _make_irc_client(self, server, channels):
-        return IRCApp(
-            self,
-            server_list=[(server.connection_address, server.port)],
-            nickname=server.nickname,
-            realname=server.nickname,
-            ident_password=server.password,
-            znc_username=server.znc_username,
-            znc_network=server.znc_network,
-            use_tls=server.use_tls,
-            channels=channels,
-            sasl_login=server.sasl_login,
-        )
-
-    @staticmethod
-    def _channel_pane_id(channel):
-        return channel.replace("#", "").lower()
-
-    @staticmethod
-    def _channel_key(channel):
-        """Return the case-insensitive key used for IRC channel state."""
-        return channel.casefold()
-
-    @staticmethod
-    def _private_pane_id(nickname):
-        """Return the case-insensitive tab ID used for direct messages."""
-        return nickname.lstrip("@+%&~").casefold()
-
-    async def _ensure_channel_tab(self, channel):
-        """Create a tab when local settings or ZNC expose a channel."""
-        channel = channel.strip()
-        if not channel:
-            return
-
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        pane_id = self._channel_pane_id(channel)
-
+    @on(Button.Pressed, "#edit-topic-button")
+    async def handle_edit_topic_button(self, event: Button.Pressed) -> None:
+        """Open the modal topic editor for the active channel when permitted."""
         try:
-            tabbed_content.get_pane(pane_id)
-        except Exception:
-            await tabbed_content.add_pane(
-                TabPane(channel, Label(), name=channel, id=pane_id)
-            )
-
-    @work(group="irc-tabs", exit_on_error=False)
-    async def ensure_channel_tab(self, channel):
-        await self._ensure_channel_tab(channel)
-
-    @work(group="irc-tree", exit_on_error=False)
-    async def update_channel_tree(self, channel, user_list):
-        await self._ensure_channel_tab(channel)
-        self.add_to_tree(channel, user_list)
-
-    def complete_nickname(self, chat_input):
-        active_pane = self.get_screen("irc").query_one(TabbedContent).active_pane
-        if active_pane is None:
-            return False
-
-        channel = active_pane.name.casefold()
-        state = getattr(chat_input, "nick_completion", None)
-
-        if (
-            state
-            and state.channel == channel
-            and chat_input.value == state.rendered_value
-            and chat_input.cursor_position == state.cursor_position
-        ):
-            state.index = (state.index + 1) % len(state.candidates)
-            nickname = state.candidates[state.index]
-            replacement = nickname + state.suffix
-
-            chat_input.value = state.before + replacement + state.after
-            chat_input.cursor_position = len(state.before) + len(replacement)
-            state.rendered_value = chat_input.value
-            state.cursor_position = chat_input.cursor_position
-            return True
-
-        before_cursor = chat_input.value[: chat_input.cursor_position]
-        match = re.search(r"(\S+)$", before_cursor)
-        if match is None:
-            return False
-
-        prefix = match.group(1).lstrip("@+%&~")
-        users = self.channel_users.get(channel, set())
-
-        candidates = sorted(
-            {
-                user.lstrip("@+%&~")
-                for user in users
-                if user.lstrip("@+%&~").casefold().startswith(prefix.casefold())
-            },
-            key=str.casefold,
-        )
-        if not candidates:
-            return False
-
-        before = before_cursor[: match.start()]
-        after = chat_input.value[chat_input.cursor_position :]
-        suffix = ": " if match.start() == 0 else ""
-        replacement = candidates[0] + suffix
-
-        chat_input.value = before + replacement + after
-        chat_input.cursor_position = len(before) + len(replacement)
-        chat_input.nick_completion = NickCompletion(
-            channel=channel,
-            before=before,
-            after=after,
-            candidates=candidates,
-            index=0,
-            suffix=suffix,
-            rendered_value=chat_input.value,
-            cursor_position=chat_input.cursor_position,
-        )
-        return True
-
-    @classmethod
-    def _message_text(cls, message):
-        text = cls._parse_irc_formatting(message)
-        rendered_message = text.plain
-
-        # Use a stable, readable color for each nick. ``hash()`` is avoided
-        # because Python randomizes it between application launches.
-        prefix = cls.MESSAGE_PREFIX_PATTERN.match(rendered_message)
-        if prefix is not None:
-            nickname = prefix.group("nickname")
-            digest = hashlib.blake2b(
-                nickname.casefold().encode("utf-8"),
-                digest_size=4,
-            ).digest()
-            color_index = int.from_bytes(digest, "big") % len(cls.NICK_COLORS)
-            text.stylize("dim", prefix.start(), prefix.start("nickname"))
-            text.stylize(
-                f"bold {cls.NICK_COLORS[color_index]}",
-                prefix.start("nickname"),
-                prefix.end("nickname"),
-            )
-            text.stylize(
-                Style.from_meta({"pm": nickname}),
-                prefix.start("nickname"),
-                prefix.end("nickname"),
-            )
-            text.stylize("dim", prefix.end("nickname"), prefix.end())
-
-        for match in cls.URL_PATTERN.finditer(rendered_message):
-            url = match.group().rstrip(".,!?;:)]}")
-            if not url:
-                continue
-
-            start = match.start()
-            end = start + len(url)
-            text.stylize("underline cyan", start, end)
-            text.stylize(f"link {url}", start, end)
-
-        return text
-
-    _IRC_TOGGLE_ATTRIBUTES = {
-        "\x02": "bold",
-        "\x16": "reverse",
-        "\x1d": "italic",
-        "\x1e": "strike",
-        "\x1f": "underline",
-    }
-
-    @classmethod
-    def _parse_irc_color(cls, message, index, foreground, background):
-        """Parse an optional mIRC color pair after ``\\x03`` and return new state."""
-        color_match = cls.IRC_COLOR_PATTERN.match(message, index)
-        if color_match is None:
-            return None, None, index
-
-        foreground = cls._irc_color(int(color_match["foreground"]))
-        background_code = color_match["background"]
-        if background_code is not None:
-            background = cls._irc_color(int(background_code))
-        return foreground, background, color_match.end()
-
-    @classmethod
-    def _parse_irc_formatting(cls, message):
-        """Convert IRC control codes in *message* into Rich styles.
-
-        IRC formatting is stateful: a color or emphasis control applies until
-        the matching control is sent again or a reset (``\\x0f``) appears.
-        Building the ``Text`` one run at a time removes those non-printing
-        controls while preserving the style active for each visible character.
-        """
-        text = Text()
-        state = {
-            "color": None,
-            "bgcolor": None,
-            "bold": False,
-            "italic": False,
-            "underline": False,
-            "reverse": False,
-            "strike": False,
-        }
-        index = 0
-        run_start = 0
-
-        def append_run(end):
-            if end != run_start:
-                text.append(message[run_start:end], style=Style(**state))
-
-        while index < len(message):
-            control = message[index]
-            if control not in "\x02\x03\x0f\x16\x1d\x1e\x1f":
-                index += 1
-                continue
-
-            append_run(index)
-            index += 1
-            run_start = index
-
-            toggle_attr = cls._IRC_TOGGLE_ATTRIBUTES.get(control)
-            if toggle_attr is not None:
-                state[toggle_attr] = not state[toggle_attr]
-            elif control == "\x03":
-                color, bgcolor, index = cls._parse_irc_color(
-                    message, index, state["color"], state["bgcolor"]
-                )
-                state["color"] = color
-                state["bgcolor"] = bgcolor
-                run_start = index
-            elif control == "\x0f":
-                for key in state:
-                    state[key] = None if key in ("color", "bgcolor") else False
-
-        append_run(len(message))
-        return text
-
-    @classmethod
-    def _irc_color(cls, code):
-        """Return the fixed RGB color for an IRC color code.
-
-        The first 16 mIRC colors are conventionally themeable. Colors 16-98
-        are the standard fixed extended palette, while 99 selects the default
-        foreground or background color.
-        """
-        if code < len(cls.IRC_COLORS):
-            return cls.IRC_COLORS[code]
-        if code < len(cls.IRC_COLORS) + len(cls.IRC_EXTENDED_COLORS):
-            return cls.IRC_EXTENDED_COLORS[code - len(cls.IRC_COLORS)]
-        return None
-
-    @classmethod
-    def _message_label(cls, message, classes=None):
-        return ChatMessage(cls._message_text(message), markup=False, classes=classes)
-
-    @staticmethod
-    def _scroll_tab_to_end(tabbed_content: TabbedContent, pane: TabPane) -> None:
-        """Scroll the chat view to the bottom if *pane* is still active."""
-        if tabbed_content.active_pane is pane:
-            tabbed_content.scroll_end(animate=False, force=True)
-
-    def _log_message(self, pane: TabPane, message_label: ChatMessage) -> None:
-        """Write a rendered message line to the active target's chat log."""
-        logger = getattr(self, "chat_logger", None)
-        if logger is None or not pane.name:
-            return
-        network = getattr(self, "active_network_name", None) or "default"
-        logger.log_message(network, pane.name, str(message_label.content))
-
-    def _append_message(self, pane, message_label, *, scroll_to_end: bool = False):
-        """Mount a message and optionally scroll to the bottom after layout."""
-        pane.mount(message_label)
-        self._log_message(pane, message_label)
-        if not scroll_to_end:
-            return
-
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        if tabbed_content.active_pane is pane:
-            message_label.call_after_refresh(
-                self._scroll_tab_to_end,
-                tabbed_content,
-                pane,
-            )
-
-    def _set_tab_unread(self, pane, unread: bool, notification: bool = False) -> None:
-        """Update an inactive tab's message and notification counters."""
-        if pane.id is None or pane.name is None:
-            return
-
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        try:
-            tab = tabbed_content.get_tab(pane)
-        except NoMatches:
-            return
-
-        if unread:
-            self.unread_tabs.add(pane.id)
-            self.unread_counts[pane.id] = self.unread_counts.get(pane.id, 0) + 1
-            if notification:
-                self.notification_counts[pane.id] = (
-                    self.notification_counts.get(pane.id, 0) + 1
-                )
-        else:
-            self.unread_tabs.discard(pane.id)
-            self.unread_counts.pop(pane.id, None)
-            self.notification_counts.pop(pane.id, None)
-
-        unread_count = self.unread_counts.get(pane.id, 0)
-        notification_count = self.notification_counts.get(pane.id, 0)
-        label = pane.name
-        if unread_count:
-            label += f" ({unread_count})"
-        if notification_count:
-            label += f"(*{notification_count})"
-        if tab.label_text != label:
-            tab.label = label
-
-    def _mark_tab_unread_if_inactive(self, pane, notification: bool = False) -> None:
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        if tabbed_content.active_pane is not pane:
-            self._set_tab_unread(pane, True, notification=notification)
-
-    def update_topic_bar(self, channel: str | None) -> None:
-        """Render the active channel's cached IRC topic below the sidebar."""
-        try:
-            topic_bar = self.get_screen("irc", IRCScreen).query_one(
-                "#topic-bar", Static
+            active_pane = (
+                self.get_screen("irc", IRCScreen).query_one(TabbedContent).active_pane
             )
         except NoMatches:
             return
-
-        if not channel or channel[0] not in "#&!+":
-            topic_bar.update("No channel selected")
+        channel = active_pane.name if active_pane is not None else None
+        if not self.can_edit_topic(channel):
+            self.notify(
+                "Channel operator (+o or +O) privileges required to edit the topic.",
+                severity="warning",
+            )
             return
-
-        topic = self.channel_topics.get(channel.casefold(), "")
-        topic_bar.update(f"({channel}) {topic or 'No topic set'}")
-
-    @work(group="channel-topics", exclusive=False, exit_on_error=False)
-    async def update_channel_topic(self, channel: str, topic: str) -> None:
-        """Cache a topic received from IRC and refresh it if it is visible."""
-        self.channel_topics[channel.casefold()] = topic
-
-        try:
-            tabbed = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        except NoMatches:
-            return
-        active_pane = tabbed.active_pane
-        if (
-            active_pane is not None
-            and active_pane.name is not None
-            and active_pane.name.casefold() == channel.casefold()
-        ):
-            self.update_topic_bar(channel)
+        self.open_topic_editor(channel)
 
     @on(TabbedContent.TabActivated)
     def clear_active_tab_unread(self, event: TabbedContent.TabActivated) -> None:
         """Read a tab as soon as the user switches to it."""
+        prev_id = getattr(self, "_last_active_pane_id", None)
+        if prev_id and prev_id != event.pane.id:
+            try:
+                previous_pane = event.tabbed_content.get_pane(prev_id)
+            except NoMatches:
+                previous_pane = None
+            self._clear_unread_marker(previous_pane)
+        self._last_active_pane_id = event.pane.id
+
         self._set_tab_unread(event.pane, False)
         self.update_topic_bar(event.pane.name)
         if event.pane.name and event.pane.name[0] in "#&!+":
@@ -722,20 +393,47 @@ class TextChat(App):
             self._clear_user_sidebar()
         chat_input = self.get_screen("irc", IRCScreen).query_one(ChatInput)
         draft = self.tab_drafts.get(event.pane.id, "")
+        chat_input.reset_history_navigation()
         chat_input.value = draft
         chat_input.cursor_position = len(draft)
         chat_input.nick_completion = None
+        if self._is_search_open():
+            search_input = self.get_screen("irc", IRCScreen).query_one(
+                "#search-input", Input
+            )
+            self._run_channel_search(search_input.value, jump_to_latest=True)
+            return
         self.call_after_refresh(
             event.tabbed_content.scroll_end,
             animate=False,
             force=True,
         )
 
-    def _stop_irc_client(self) -> None:
-        """Disconnect and stop the active IRC client if one exists."""
-        stop = getattr(getattr(self, "irc_client", None), "stop", None)
-        if callable(stop):
-            stop()
+    @on(Input.Changed, "#search-input")
+    def handle_search_query_changed(self, event: Input.Changed) -> None:
+        if self._is_search_open():
+            self._run_channel_search(event.value, jump_to_latest=True)
+
+    @on(Input.Submitted, "#search-input")
+    def handle_search_submitted(self, event: Input.Submitted) -> None:
+        self._step_channel_search(1)
+
+    @on(Button.Pressed, "#search-prev")
+    def handle_search_prev(self, event: Button.Pressed) -> None:
+        self._step_channel_search(-1)
+
+    @on(Button.Pressed, "#search-next")
+    def handle_search_next(self, event: Button.Pressed) -> None:
+        self._step_channel_search(1)
+
+    @on(Button.Pressed, "#search-close")
+    def handle_search_close(self, event: Button.Pressed) -> None:
+        self.action_close_search()
+
+    @on(Button.Pressed, "#reconnect-button")
+    async def handle_reconnect_button(self, event: Button.Pressed) -> None:
+        """Reconnect to the active server while keeping existing chat history."""
+        await self.reconnect_current_server()
 
     def action_request_quit(self) -> None:
         if isinstance(self.screen, QuitScreen):
@@ -749,62 +447,40 @@ class TextChat(App):
         self.push_screen(QuitScreen(), check_quit)
 
     def action_open_settings(self) -> None:
+        if isinstance(self.screen, SettingsScreen):
+            return
         self.push_screen(SettingsScreen())
 
-    async def show_network_picker(self) -> None:
-        """Show saved profiles and connect only after the user selects one."""
-        servers = await self.channel_ops.get_servers()
-        if not servers:
-            self.switch_mode("settings")
-            return
+    @work(group="irc-tabs", exit_on_error=False)
+    async def ensure_channel_tab(self, channel):
+        await self._ensure_channel_tab(channel)
 
-        def connect_selected(selection: int | str) -> None:
-            if selection == "settings":
-                self.action_open_settings()
-            elif isinstance(selection, int):
-                self.call_after_refresh(self.connect_saved_server, selection)
+    @work(group="irc-tree", exit_on_error=False)
+    async def update_channel_tree(self, channel, user_list):
+        await self._ensure_channel_tab(channel)
+        self.add_to_tree(channel, user_list)
 
-        self.push_screen(NetworkPickerScreen(servers), connect_selected)
+    @work(group="channel-topics", exclusive=False, exit_on_error=False)
+    async def update_channel_topic(self, channel: str, topic: str) -> None:
+        """Cache a topic received from IRC and refresh it if it is visible."""
+        self.channel_topics[channel.casefold()] = topic
 
-    async def action_close_current_tab(self) -> None:
-        """Hide the active tab without parting the ZNC channel."""
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        active_pane = tabbed_content.active_pane
-        if active_pane is None or not active_pane.name:
-            return
-        self.tab_drafts.pop(active_pane.id, None)
-        await self._close_channel_tab(active_pane.name)
-
-    async def _close_channel_tab(self, channel) -> None:
-        """Remove one tab without sending an IRC PART command."""
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        pane_id = self._channel_pane_id(channel)
         try:
-            pane = tabbed_content.get_pane(pane_id)
-        except NoMatches:
+            tabbed = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
+        except (NoMatches, KeyError):
             return
-        if pane.id is not None:
-            self.unread_tabs.discard(pane.id)
-            self.unread_counts.pop(pane.id, None)
-            self.notification_counts.pop(pane.id, None)
-        await tabbed_content.remove_pane(pane_id)
+        active_pane = tabbed.active_pane
+        if (
+            active_pane is not None
+            and active_pane.name is not None
+            and active_pane.name.casefold() == channel.casefold()
+        ):
+            self.update_topic_bar(channel)
 
     @work(group="private-messages", exclusive=False, exit_on_error=False)
     async def open_private_message(self, nickname) -> None:
         """Open and select a private-message tab for an IRC nickname."""
-        nickname = nickname.lstrip("@+%&~")
-        if not nickname:
-            return
-
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        pane_id = self._private_pane_id(nickname)
-        try:
-            tabbed_content.get_pane(pane_id)
-        except NoMatches:
-            await tabbed_content.add_pane(
-                TabPane(nickname, Label(), name=nickname, id=pane_id)
-            )
-        tabbed_content.active = pane_id
+        await self.ensure_private_tab(nickname, activate=True)
 
     @work(group="channel-tabs", exclusive=False, exit_on_error=False)
     async def open_channel_tab(self, channel) -> None:
@@ -820,55 +496,109 @@ class TextChat(App):
     async def part_channel(self, channel) -> None:
         await self.irc_client.part_channel(channel)
 
-    async def part_current_channel(self) -> None:
-        """Part the active IRC channel, but never treat a PM as a channel."""
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        active_pane = tabbed_content.active_pane
-        channel = active_pane.name if active_pane is not None else None
-
-        if not channel or channel[0] not in "#&!+":
-            self.notify("/part must be used from a channel tab")
-            return
-
-        await self.irc_client.part_channel(channel)
-
-    def request_whois(self, nickname) -> None:
-        self.irc_client.request_whois(nickname)
-
     @work(group="whois-results", exclusive=False, exit_on_error=False)
     async def handle_whois_result(self, info: WhoisInfo) -> None:
-        await self.push_screen(WhoisScreen(info))
+        channel = self._active_channel_name()
+        can_moderate = bool(channel and self.can_edit_topic(channel))
+        nick_key = strip_status_prefixes(info.nickname).casefold()
+        ignored = list(getattr(self, "ignore_masks", []) or [])
+        is_ignored = any(mask.casefold() == nick_key for mask in ignored)
 
-    async def action_return_home(self) -> None:
-        """Return from settings without replacing an active IRC connection."""
-        if hasattr(self, "irc_client"):
-            if isinstance(self.screen, SettingsScreen):
-                await self.pop_screen()
-            return
+        async def handle_action(action: str | None) -> None:
+            if action == "toggle_ignore":
+                if is_ignored:
+                    await self._handle_unignore_command(info.nickname)
+                else:
+                    await self._handle_ignore_command(info.nickname)
+                return
+            if not channel or getattr(self, "irc_client", None) is None:
+                return
+            if action == "op":
+                self._run_connection_command(
+                    lambda: self.irc_client.send_mode(channel, f"+o {info.nickname}")
+                )
+            elif action == "voice":
+                self._run_connection_command(
+                    lambda: self.irc_client.send_mode(channel, f"+v {info.nickname}")
+                )
+            elif action == "kick":
+                self._run_connection_command(
+                    lambda: self.irc_client.connection.kick(channel, info.nickname, "")
+                )
+            elif action == "ban":
+                self._run_connection_command(
+                    lambda: self.irc_client.ban_user(channel, info.nickname)
+                )
 
-        if self.current_mode == "settings":
-            self.switch_mode("irc")
-        await self.show_network_picker()
-
-    async def kick_from_current_channel(self, argument: str) -> None:
-        tabbed = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        pane = tabbed.active_pane
-        channel = pane.name if pane else None
-
-        if not channel or channel[0] not in "#&!+":
-            self.notify("/kick must be used from a channel tab")
-            return
-
-        nickname, _, reason = argument.strip().partition(" ")
-        if not nickname:
-            self.notify("Usage: /kick <nickname> [reason]")
-            return
-
-        self.irc_client.connection.kick(
-            channel,
-            nickname.lstrip("@+%&~"),
-            reason.strip(),
+        await self.push_screen(
+            WhoisScreen(
+                info,
+                channel=channel,
+                can_moderate=can_moderate,
+                is_ignored=is_ignored,
+            ),
+            handle_action,
         )
+
+    def refresh_channel_browser(self, pattern: str = "") -> None:
+        """Request a quiet, safe /LIST update for the open ChannelListScreen."""
+        if getattr(self, "irc_client", None) is None:
+            return
+        self._run_connection_command(
+            lambda: self.irc_client.request_channel_browser_list(pattern)
+        )
+
+    def open_or_join_channel(self, channel: str) -> None:
+        """Switch to an open channel tab or join the channel if connected."""
+        if not channel:
+            return
+        try:
+            tabbed = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
+            pane_id = self._channel_pane_id(channel)
+            tabbed.get_pane(pane_id)
+            tabbed.active = pane_id
+            return
+        except NoMatches:
+            pass
+        if getattr(self, "irc_client", None) is not None:
+            self.join_clicked_channel(channel)
+
+    @work(group="channel-tabs", exclusive=False, exit_on_error=False)
+    async def join_clicked_channel(self, channel: str) -> None:
+        await self.irc_client.join_channel(channel)
+
+    @work(group="channel-browser-progress", exclusive=True, exit_on_error=False)
+    async def handle_channel_list_progress(
+        self, entries: list[tuple[str, str, str]]
+    ) -> None:
+        """Stream partial /LIST batches into ChannelListScreen without lag."""
+        if isinstance(self.screen, ChannelListScreen):
+            self.screen.set_entries(entries, loading=True)
+
+    @work(group="channel-browser", exclusive=True, exit_on_error=False)
+    async def handle_channel_list_complete(
+        self, entries: list[tuple[str, str, str]]
+    ) -> None:
+        """Update an open ChannelListScreen when RPL_LISTEND arrives."""
+        if isinstance(self.screen, ChannelListScreen):
+            self.screen.set_entries(entries, loading=False)
+
+    async def open_channel_browser(self, pattern: str = "") -> None:
+        """Open the lazy-loaded server channel browser without flooding Status."""
+        cached = list(getattr(self.irc_client, "_channel_list_entries", []) or [])
+        clean_pattern = pattern.strip()
+        should_fetch = bool(clean_pattern) or not cached
+
+        async def handle_join(selected: str | None) -> None:
+            if selected and getattr(self, "irc_client", None) is not None:
+                await self.irc_client.join_channel(selected)
+
+        self.push_screen(
+            ChannelListScreen(cached, filter_text=pattern, loading=should_fetch),
+            handle_join,
+        )
+        if should_fetch:
+            self.refresh_channel_browser(pattern)
 
     @work(group="kicked-channel", exclusive=False, exit_on_error=False)
     async def handle_local_kick(
@@ -882,39 +612,10 @@ class TextChat(App):
         def handle_choice(rejoin: bool) -> None:
             if not rejoin:
                 return
-
             self.notify(f"Rejoining ({channel})…", title="Textchat")
             self.irc_client.connection.join(channel)
 
         self.push_screen(KickedScreen(channel, kicker, reason), handle_choice)
-
-    async def invite_to_channel(self, argument: str) -> None:
-        """Send an IRC INVITE for ``/invite <nickname> [channel]``."""
-        parts = argument.split()
-        if not parts:
-            self.notify("Usage: /invite <nickname> [channel]")
-            return
-
-        if len(parts) == 1:
-            tabbed = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-            pane = tabbed.active_pane
-            channel = pane.name if pane else None
-            if not channel or channel[0] not in "#&!+":
-                self.notify("Usage: /invite <nickname> <channel>")
-                return
-            nickname = parts[0]
-        elif len(parts) == 2:
-            nickname, channel = parts
-        else:
-            self.notify("Usage: /invite <nickname> [channel]")
-            return
-
-        try:
-            await self.irc_client._intercept_invite(f"/invite {nickname} {channel}")
-        except ServerNotConnectedError:
-            self._request_reconnect(
-                "Connection lost. Reconnecting… Invite was not sent."
-            )
 
     @work(group="irc-invites", exclusive=False, exit_on_error=False)
     async def handle_invite_sent(self, channel: str, nickname: str) -> None:
@@ -929,7 +630,7 @@ class TextChat(App):
         except NoMatches:
             return
 
-        now = datetime.now().strftime("%H:%M")
+        now = self.format_timestamp()
         self._append_message(
             pane,
             self._message_label(
@@ -955,263 +656,59 @@ class TextChat(App):
 
         self.push_screen(InvitedScreen(channel, inviter), handle_choice)
 
-    def _request_reconnect(self, message: str) -> bool:
-        """Start one reconnect worker after an attempted send has failed."""
-        if (
-            self._reconnect_pending
-            or self.active_server_id is None
-            or not hasattr(self, "irc_client")
-        ):
-            return False
+    @work(group="connection-state", exclusive=True, exit_on_error=False)
+    async def handle_connection_lost(self, reason: str = "Connection lost") -> None:
+        """Kill any leftover client state and mark the UI as disconnected."""
+        already_disconnected = getattr(self, "connection_lost", False) and not getattr(
+            self, "_reconnecting", False
+        )
+        self._reconnecting = False
+        self._reconnect_pending = False
+        self.connection_lost = True
+        self._set_disconnected_ui(True, connecting=False)
+        if not already_disconnected:
+            self._append_status_to_open_tabs(f"* Disconnected ({reason})")
+        self.notify(
+            f"{reason}. Click Reconnect to rejoin.",
+            title="Disconnected",
+            severity="warning",
+        )
 
-        self._reconnect_pending = True
-        self.notify(message, title="Textchat")
-        self.reconnect_after_send_failure(self.active_server_id)
-        return True
+    @work(group="connection-state", exclusive=True, exit_on_error=False)
+    async def handle_connection_restored(self) -> None:
+        """Restore tab labels and input state once a connection is active."""
+        was_disconnected = getattr(self, "connection_lost", False) or getattr(
+            self, "_reconnecting", False
+        )
+        self.connection_lost = False
+        self._reconnecting = False
+        self._reconnect_pending = False
+        self._set_disconnected_ui(False)
+        if was_disconnected:
+            self._append_status_to_open_tabs("* Reconnected")
 
     @work(group="send-failure-reconnect", exclusive=True, exit_on_error=False)
     async def reconnect_after_send_failure(self, server_id) -> None:
         try:
-            await self.connect_saved_server(server_id)
+            await self.connect_saved_server(server_id, preserve_tabs=True)
         finally:
             self._reconnect_pending = False
 
-    async def _reset_connection_view(self) -> None:
-        """Remove the previous server's tabs and sidebars before reconnecting."""
-        try:
-            irc_screen = self.get_screen("irc", IRCScreen)
-            tabbed_content = irc_screen.query_one(TabbedContent)
-            channel_tree = irc_screen.query_one(ChannelTree)
-            user_tree = irc_screen.query_one(UserTree)
-        except NoMatches:
-            return
-
-        switcher = tabbed_content.get_child_by_type(ContentSwitcher)
-        panes = [pane for pane in switcher.children if isinstance(pane, TabPane)]
-        for pane in panes:
-            if pane.id is not None:
-                await tabbed_content.remove_pane(pane.id)
-
-        channel_tree.clear()
-        user_tree.reset("Users")
-        user_tree.root.expand()
-        self.channel_users.clear()
-        self.channel_topics.clear()
-        self.node_list.clear()
-        self.selected_sidebar_channel = None
-        self.unread_tabs.clear()
-        self.unread_counts.clear()
-        self.notification_counts.clear()
-        self.channel_list = None
-
-    @staticmethod
-    def _network_log_name(server) -> str:
-        name = (
-            server.profile_name
-            or server.connection_address
-            or server.server_address
-            or "default"
-        )
-        if server.znc_network and server.znc_network not in name:
-            return f"{name}-{server.znc_network}"
-        return name
-
-    async def connect_saved_server(self, server_id) -> None:
-        """Make one saved profile active and reconnect the single IRC client."""
-        server = await self.channel_ops.get_server_info(server_id)
-        if server is None:
-            self.notify("That server profile no longer exists.")
-            return
-
-        await self.channel_ops.set_active_server(server.id)
-        self.active_server_id = server.id
-        self.active_network_name = self._network_log_name(server)
-
-        await asyncio.to_thread(self._stop_irc_client)
-
-        irc_screen = self.get_screen("irc", IRCScreen)
-        if self.screen is not irc_screen:
-            # Always return to the installed IRC screen. Switching modes here
-            # would create a second, empty IRCScreen while channel tabs are
-            # added to this installed instance.
-            await self.push_screen("irc")
-
-        await self._reset_connection_view()
-        channels = await load_channels(server.id)
-        for channel in channels:
-            await self._ensure_channel_tab(channel)
-
-        self.irc_client = self._make_irc_client(server, channels)
-        self.irc_client.start_event_loop()
-
-    async def _handle_chat_command(self, message) -> None:
-        """Dispatch commands handled by Textchat itself."""
-        command, _, argument = message.partition(" ")
-        match command:
-            case "/join":
-                await self.irc_client._intercept_join(message)
-
-            case "/part":
-                if argument.strip():
-                    await self.irc_client._intercept_part(message)
-                else:
-                    await self.part_current_channel()
-
-            case "/whois":
-                await self.irc_client._intercept_whois(message)
-
-            case "/close":
-                await self.action_close_current_tab()
-
-            case "/kick":
-                if argument.lstrip().startswith(("#", "&", "!", "+")):
-                    await self.irc_client._intercept_kick(message)
-                else:
-                    await self.kick_from_current_channel(argument)
-
-            case "/invite":
-                await self.invite_to_channel(argument)
-
-            case "/nick":
-                await self.irc_client._intercept_nick(message)
-
-            case "/me":
-                await self._send_action(argument.strip())
-
-            case "/msg":
-                await self.irc_client._intercept_msg(message)
-
-            case _:
-                self.notify(f"Unknown command: {command}")
-
-    async def _send_plain_message(self, message) -> None:
-        """Send and render a non-command message in the active tab."""
-        try:
-            self.tab = (
-                self.get_screen("irc", IRCScreen).query_one(TabbedContent).active_pane
-            )
-        except NoMatches:
-            return
-
-        if self.tab is None or not self.tab.name:
-            return
-
-        try:
-            self.irc_client.connection.privmsg(
-                self.tab.name.replace("@", "").replace("+", ""),
-                message,
-            )
-        except ServerNotConnectedError:
-            self._request_reconnect(
-                "Connection lost. Reconnecting… Message was not sent."
-            )
-            return
-        now = datetime.now().strftime("%H:%M")
-        self._append_message(
-            self.tab,
-            self._message_label(f"{now} <{self.irc_client.nickname}> {message}"),
-            scroll_to_end=True,
-        )
-
-    async def display_sent_private_message(self, nickname: str, message: str) -> None:
-        """Open a direct-message tab and display a successfully sent message."""
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        pane_id = self._private_pane_id(nickname)
-        try:
-            pane = tabbed_content.get_pane(pane_id)
-        except NoMatches:
-            await tabbed_content.add_pane(
-                TabPane(nickname, Label(), name=nickname, id=pane_id)
-            )
-            pane = tabbed_content.get_pane(pane_id)
-
-        tabbed_content.active = pane_id
-        now = datetime.now().strftime("%H:%M")
-        self._append_message(
-            pane,
-            self._message_label(f"{now} <{self.irc_client.nickname}> {message}"),
-            scroll_to_end=True,
-        )
-
-    async def _send_action(self, action: str) -> None:
-        """Send an IRC CTCP ACTION and show it in the active conversation."""
-        if not action:
-            self.notify("Usage: /me <action>")
-            return
-
-        try:
-            self.tab = (
-                self.get_screen("irc", IRCScreen).query_one(TabbedContent).active_pane
-            )
-        except NoMatches:
-            return
-
-        if self.tab is None or not self.tab.name:
-            return
-
-        try:
-            self.irc_client.connection.action(
-                self.tab.name.replace("@", "").replace("+", ""),
-                action,
-            )
-        except ServerNotConnectedError:
-            self._request_reconnect(
-                "Connection lost. Reconnecting… Action was not sent."
-            )
-            return
-
-        now = datetime.now().strftime("%H:%M")
-        self._append_message(
-            self.tab,
-            self._message_label(
-                f"{now} * {self.irc_client.nickname} {action}",
-                classes="italics",
-            ),
-            scroll_to_end=True,
-        )
-
-    @on(ChatInput.Submitted)
-    async def send_message(self, event) -> None:
-        try:
-            chat_input = self.get_screen("irc", IRCScreen).query_one(ChatInput)
-        except NoMatches:
-            return
-
-        chat_input.value = ""
-        message = event.value.strip()
-        if not message:
-            return
-
-        command = message.split(maxsplit=1)[0]
-        if command in self.action_list:
-            await self._handle_chat_command(message)
-        else:
-            await self._send_plain_message(message)
-
-    def get_channel_list(self):
-        if self.channel_list is None:
-            return None
-
-        return self.channel_list
-
-    def _notify(self, message: str, title: str) -> None:
-        """Show Textual's notice and, on macOS, a native desktop notification."""
-        self.notify(message, title=title)
-        self.send_macos_notification(title, message)
-
-    @work(
-        group="macos-notifications",
-        exclusive=False,
-        exit_on_error=False,
-    )
+    @work(group="macos-notifications", exclusive=False, exit_on_error=False)
     async def send_macos_notification(self, title: str, message: str) -> None:
-        await send_desktop_notification(title, message)
+        pending = getattr(self, "_pending_notification_tabs", None)
+        tab_id = pending.popleft() if pending else None
 
-    @work(
-        group="macos-notification-permission",
-        exclusive=True,
-        exit_on_error=False,
-    )
+        def handle_click() -> None:
+            self._handle_notification_click(tab_id)
+
+        await send_desktop_notification(
+            title,
+            message,
+            on_clicked=handle_click if tab_id else None,
+        )
+
+    @work(group="macos-notification-permission", exclusive=True, exit_on_error=False)
     async def request_macos_notification_permission(self) -> None:
         """Request native-notification permission while the chat is visible."""
         if not await request_desktop_notification_permission():
@@ -1220,161 +717,6 @@ class TextChat(App):
                 title="Notifications disabled",
                 severity="warning",
             )
-
-    def irc_message(
-        self,
-        time,
-        channel,
-        sender,
-        message,
-        classes,
-        mark_unread=True,
-    ):
-        self.tab = (
-            self.get_screen("irc", IRCScreen)
-            .query_one(TabbedContent)
-            .get_pane(channel.replace("#", "").lower())
-        )
-
-        notification = self.irc_client.nickname in message
-        if notification:
-            self._notify(f"{time} <{sender}> {message}", title=channel)
-
-        self._append_message(
-            self.tab,
-            self._message_label(
-                f"{time} <{sender}> {message}",
-                classes="highlight" if notification else classes,
-            ),
-            scroll_to_end=notification,
-        )
-
-        if mark_unread:
-            self._mark_tab_unread_if_inactive(self.tab, notification=notification)
-
-    async def received_private_message(self, time, sender, message, classes):
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        pane_id = self._private_pane_id(sender)
-
-        try:
-            self.tab = tabbed_content.get_pane(pane_id)
-        except NoMatches:
-            await tabbed_content.add_pane(
-                TabPane(sender, Label(), name=sender, id=pane_id)
-            )
-            self.tab = tabbed_content.get_pane(pane_id)
-
-        self._append_message(
-            self.tab,
-            self._message_label(
-                f"{time} <{sender}> {message}",
-                classes=classes,
-            ),
-        )
-        if tabbed_content.active_pane != self.tab:
-            self._notify(f"<{sender}> {message}", title="Private Message")
-        self._mark_tab_unread_if_inactive(self.tab, notification=True)
-
-    def irc_action(self, time, channel, sender, action):
-        """Render a CTCP ACTION received in a channel."""
-        self.tab = (
-            self.get_screen("irc", IRCScreen)
-            .query_one(TabbedContent)
-            .get_pane(channel.replace("#", "").lower())
-        )
-        notification = self.irc_client.nickname in action
-        line = f"{time} * {sender} {action}"
-        if notification:
-            self._notify(line, title=channel)
-
-        self._append_message(
-            self.tab,
-            self._message_label(
-                line,
-                classes="highlight" if notification else "italics",
-            ),
-            scroll_to_end=notification,
-        )
-        self._mark_tab_unread_if_inactive(self.tab, notification=notification)
-
-    async def received_private_action(self, time, sender, action):
-        """Render a CTCP ACTION received in a private-message tab."""
-        tabbed_content = self.get_screen("irc", IRCScreen).query_one(TabbedContent)
-        line = f"{time} * {sender} {action}"
-        pane_id = self._private_pane_id(sender)
-
-        try:
-            self.tab = tabbed_content.get_pane(pane_id)
-        except NoMatches:
-            await tabbed_content.add_pane(
-                TabPane(sender, Label(), name=sender, id=pane_id)
-            )
-            self.tab = tabbed_content.get_pane(pane_id)
-
-        self._append_message(
-            self.tab,
-            self._message_label(line, classes="italics"),
-        )
-        if tabbed_content.active_pane != self.tab:
-            self._notify(line, title="Private Message")
-        self._mark_tab_unread_if_inactive(self.tab, notification=True)
-
-    def add_to_tree(self, channel, user_list):
-        """Update one channel entry and refresh its roster if it is selected."""
-        tree = self.get_screen("irc", IRCScreen).query_one(ChannelTree)
-        channel_key = self._channel_key(channel)
-        self.channel_users[channel_key] = set(user_list)
-
-        channel_node = self.node_list.get(channel_key)
-        if channel_node is None:
-            channel_node = tree.root.add_leaf(
-                channel,
-                data={"id": channel, "kind": "channel"},
-            )
-            self.node_list[channel_key] = channel_node
-            self.channel_list = channel_node
-
-        if self.selected_sidebar_channel == channel_key:
-            self._render_user_sidebar(channel)
-
-    def select_sidebar_channel(self, channel, *, activate_tab=True):
-        """Show a channel's members and optionally switch to its chat tab."""
-        channel_key = self._channel_key(channel)
-        self.selected_sidebar_channel = channel_key
-        self._render_user_sidebar(channel)
-
-        if activate_tab:
-            self.open_channel_tab(channel)
-
-    def _render_user_sidebar(self, channel):
-        """Render only the users belonging to the selected channel."""
-        tree = self.get_screen("irc", IRCScreen).query_one(UserTree)
-        users = self.channel_users.get(self._channel_key(channel), set())
-
-        tree.reset(f"Users · {channel}")
-        for user in sorted(
-            users,
-            key=lambda nickname: nickname.lstrip("@+%&~").casefold(),
-        ):
-            tree.root.add_leaf(user, data={"id": user, "kind": "user"})
-        tree.root.expand()
-
-    def _clear_user_sidebar(self):
-        """Clear the roster when the active chat is not an IRC channel."""
-        tree = self.get_screen("irc", IRCScreen).query_one(UserTree)
-        tree.reset("Users")
-        tree.root.expand()
-
-    def remove_from_tree(self, channel):
-        channel_key = self._channel_key(channel)
-        node = self.node_list.pop(channel_key, None)
-        if node is not None:
-            node.remove()
-        self.channel_users.pop(channel_key, None)
-        self.channel_topics.pop(channel_key, None)
-        if self.selected_sidebar_channel == channel_key:
-            self.selected_sidebar_channel = None
-            self._clear_user_sidebar()
 
     @work(group="irc-messages", exclusive=False, exit_on_error=False)
     async def handle_irc_message(
@@ -1385,9 +727,10 @@ class TextChat(App):
         message,
         classes,
         mark_unread=True,
+        scroll_to_end=False,
+        allow_highlight=True,
     ):
         worker = get_current_worker()
-
         if not worker.is_cancelled:
             await self._ensure_channel_tab(channel)
             self.irc_message(
@@ -1397,33 +740,183 @@ class TextChat(App):
                 message,
                 classes,
                 mark_unread,
+                scroll_to_end=scroll_to_end,
+                allow_highlight=allow_highlight,
             )
 
-    @work(
-        group="irc-private-messages",
-        exclusive=False,
-        exit_on_error=False,
-    )
-    async def handle_private_message(self, time, sender, message, classes):
+    @work(group="irc-private-messages", exclusive=False, exit_on_error=False)
+    async def handle_private_message(
+        self,
+        time,
+        sender,
+        message,
+        classes,
+        *,
+        tab_target=None,
+        is_self=False,
+        scroll_to_end=False,
+    ):
         worker = get_current_worker()
-
         if not worker.is_cancelled:
-            await self.received_private_message(time, sender, message, classes)
+            await self.received_private_message(
+                time,
+                sender,
+                message,
+                classes,
+                tab_target=tab_target,
+                is_self=is_self,
+                scroll_to_end=scroll_to_end,
+            )
 
     @work(group="irc-actions", exclusive=False, exit_on_error=False)
-    async def handle_irc_action(self, time, channel, sender, action):
+    async def handle_irc_action(
+        self,
+        time,
+        channel,
+        sender,
+        action,
+        *,
+        mark_unread=True,
+        scroll_to_end=False,
+        allow_highlight=True,
+    ):
         worker = get_current_worker()
-
         if not worker.is_cancelled:
             await self._ensure_channel_tab(channel)
-            self.irc_action(time, channel, sender, action)
+            self.irc_action(
+                time,
+                channel,
+                sender,
+                action,
+                mark_unread=mark_unread,
+                scroll_to_end=scroll_to_end,
+                allow_highlight=allow_highlight,
+            )
 
     @work(group="irc-private-actions", exclusive=False, exit_on_error=False)
-    async def handle_private_action(self, time, sender, action):
+    async def handle_private_action(
+        self,
+        time,
+        sender,
+        action,
+        *,
+        tab_target=None,
+        is_self=False,
+        scroll_to_end=False,
+    ):
         worker = get_current_worker()
-
         if not worker.is_cancelled:
-            await self.received_private_action(time, sender, action)
+            await self.received_private_action(
+                time,
+                sender,
+                action,
+                tab_target=tab_target,
+                is_self=is_self,
+                scroll_to_end=scroll_to_end,
+            )
+
+    @work(group="irc-presence", exclusive=False, exit_on_error=False)
+    async def handle_user_away(
+        self, nickname: str, away_message: str | None, timestamp: str
+    ) -> None:
+        """Update cached away state, sidebar indicator, and open PM tab."""
+        nick_key = strip_status_prefixes(nickname).casefold()
+        if away_message:
+            self.away_users[nick_key] = away_message
+            status = f"{timestamp} * {nickname} is away ({away_message})"
+        else:
+            self.away_users.pop(nick_key, None)
+            status = f"{timestamp} * {nickname} is back"
+
+        if self.selected_sidebar_channel:
+            users = self.channel_users.get(self.selected_sidebar_channel, set())
+            if any(
+                strip_status_prefixes(user).casefold() == nick_key for user in users
+            ):
+                channel = self.selected_sidebar_channel
+                node = self.node_list.get(self.selected_sidebar_channel)
+                if node is not None and isinstance(node.data, dict):
+                    channel = node.data.get("id", channel)
+                self._render_user_sidebar(channel)
+
+        self._append_pm_status_if_open(nickname, status)
+
+    @work(group="irc-presence", exclusive=False, exit_on_error=False)
+    async def handle_user_account(
+        self, nickname: str, account: str | None, timestamp: str
+    ) -> None:
+        """Update cached account state and log in an open PM tab if present."""
+        nick_key = strip_status_prefixes(nickname).casefold()
+        if account:
+            self.user_accounts[nick_key] = account
+            status = f"{timestamp} * {nickname} identified as {account}"
+        else:
+            self.user_accounts.pop(nick_key, None)
+            status = f"{timestamp} * {nickname} logged out of account"
+
+        self._append_pm_status_if_open(nickname, status)
+
+    @work(group="irc-presence", exclusive=False, exit_on_error=False)
+    async def handle_user_mode(
+        self,
+        target: str,
+        modes_change: str,
+        setter: str,
+        active_modes: str,
+        timestamp: str,
+        *,
+        is_snapshot: bool = False,
+    ) -> None:
+        """Display a user mode update in the active conversation tab or notify."""
+        if is_snapshot:
+            summary = f"{timestamp} * User modes for {target}: {modes_change}"
+        else:
+            mode_suffix = f" (active: +{active_modes})" if active_modes else ""
+            summary = (
+                f"{timestamp} * {setter} sets user mode "
+                f"{modes_change} on {target}{mode_suffix}"
+            )
+
+        try:
+            pane = (
+                self.get_screen("irc", IRCScreen).query_one(TabbedContent).active_pane
+            )
+        except NoMatches:
+            pane = None
+
+        if pane is not None and pane.name:
+            self._append_message(pane, self._message_label(summary, classes="italics"))
+        else:
+            self.notify(summary)
+
+    @work(group="irc-status", exclusive=False, exit_on_error=False)
+    async def handle_server_status(
+        self,
+        timestamp: str,
+        source: str,
+        message: str,
+        *,
+        classes: str | None = "italics",
+        mark_unread: bool = False,
+        notify_severity: str | None = None,
+    ) -> None:
+        """Log a server banner, MOTD line, server notice, or IRC error."""
+        line = (
+            f"{timestamp} [{source}] {message}"
+            if source
+            else f"{timestamp} * {message}"
+        )
+        pane = await self._ensure_server_status_tab()
+        if pane is not None:
+            self._append_message(
+                pane,
+                self._message_label(line, classes=classes),
+            )
+            if mark_unread:
+                self._mark_tab_unread_if_inactive(pane)
+
+        if notify_severity is not None:
+            self.notify(message, severity=notify_severity)
 
     async def on_unmount(self) -> None:
         await asyncio.to_thread(self._stop_irc_client)

@@ -1,4 +1,4 @@
-"""System clipboard integration for platforms and terminals beyond OSC 52."""
+# System clipboard integration for platforms and terminals beyond OSC 52.
 import os
 import shutil
 import subprocess

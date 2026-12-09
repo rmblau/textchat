@@ -1,4 +1,4 @@
-"""Persistent per-network, per-target IRC chat logging."""
+# Persistent per-network, per-target IRC chat logging.
 import os
 import re
 import threading

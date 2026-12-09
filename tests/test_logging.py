@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import textchat.db.base as db_base
@@ -9,9 +10,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.ext.asyncio import create_async_engine
 from textchat.db.db import ChannelOperations
 from textchat.ircchat import TextChat
+from textchat.screens.directory_picker import DirectoryPickerScreen
+from textchat.screens.directory_picker import FolderTree
+from textchat.screens.directory_picker import resolve_existing_directory
 from textchat.screens.settings import SettingsScreen
 from textchat.utils.chatlog import ChatLogger
 from textchat.utils.chatlog import sanitize_log_segment
+from textual.widgets import DirectoryTree
+from textual.widgets import Input
 
 
 def test_chat_logger_writes_and_reads_sanitized_logs(tmp_path):
@@ -163,5 +169,87 @@ def test_textchat_logs_sent_and_received_messages(monkeypatch, tmp_path):
 
             pm_lines = app.chat_logger.read_recent_lines("Libera", "bob")
             assert pm_lines == ["12:01 <bob> secret"]
+
+    asyncio.run(scenario())
+
+
+def test_settings_logging_directory_picker_selects_and_saves_folder(
+    monkeypatch, tmp_path
+):
+    db_path = tmp_path / "picker.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    session_factory = async_sessionmaker(bind=engine, expire_on_commit=False)
+
+    monkeypatch.setattr(db_base, "engine", engine)
+    monkeypatch.setattr(db_base, "Session", session_factory)
+    monkeypatch.setattr(db_module, "Session", session_factory)
+    monkeypatch.setattr(
+        TextChat, "request_macos_notification_permission", lambda self: None
+    )
+    monkeypatch.setattr(
+        TextChat, "send_macos_notification", lambda self, title, message: None
+    )
+
+    nested_dir = tmp_path / "custom-logs"
+    nested_dir.mkdir()
+    other_file = tmp_path / "not-a-folder.txt"
+    other_file.write_text("ignore me", encoding="utf-8")
+
+    assert resolve_existing_directory(nested_dir / "new" / "child") == nested_dir
+
+    async def scenario():
+        await db_base.create_table()
+        ops = ChannelOperations()
+        await ops.save_logging_settings(True, str(tmp_path / "nonexistent-start"))
+
+        app = TextChat()
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            assert isinstance(app.screen, SettingsScreen)
+            dir_input = app.screen.query_one("#logging_directory", Input)
+            initial_val = dir_input.value
+
+            # Open picker via Browse… button and cancel first.
+            browse_btn = app.screen.query_one("#browse-log-dir")
+            browse_btn.scroll_visible(animate=False)
+            await pilot.pause()
+            await pilot.click("#browse-log-dir")
+            await pilot.pause()
+            assert isinstance(app.screen, DirectoryPickerScreen)
+            tree = app.screen.query_one("#dir-picker-tree", FolderTree)
+            assert Path(tree.path) == tmp_path
+            filtered = list(tree.filter_paths([nested_dir, other_file]))
+            assert filtered == [nested_dir]
+
+            await pilot.click("#cancel-dir")
+            await pilot.pause()
+            assert isinstance(app.screen, SettingsScreen)
+            assert dir_input.value == initial_val
+
+            # Re-open picker, select custom folder, and confirm.
+            app.screen.query_one("#browse-log-dir").scroll_visible(animate=False)
+            await pilot.pause()
+            await pilot.click("#browse-log-dir")
+            await pilot.pause()
+            assert isinstance(app.screen, DirectoryPickerScreen)
+            picker_tree = app.screen.query_one("#dir-picker-tree", FolderTree)
+            picker_tree.post_message(
+                DirectoryTree.DirectorySelected(picker_tree, nested_dir)
+            )
+            await pilot.pause()
+            assert app.screen.query_one("#selected-directory", Input).value == str(
+                nested_dir
+            )
+
+            await pilot.click("#select-dir")
+            await pilot.pause()
+
+            assert isinstance(app.screen, SettingsScreen)
+            assert dir_input.value == str(nested_dir)
+            assert app.chat_logger.directory == nested_dir
+            saved = await ops.get_logging_settings()
+            assert saved["directory"] == str(nested_dir)
+
+        await engine.dispose()
 
     asyncio.run(scenario())

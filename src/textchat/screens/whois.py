@@ -1,5 +1,6 @@
 from textchat.client import WhoisInfo
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.containers import Vertical
 from textual.screen import ModalScreen
@@ -7,12 +8,24 @@ from textual.widgets import Button
 from textual.widgets import Label
 
 
-class WhoisScreen(ModalScreen[None]):
-    """Display the completed server response for a WHOIS request."""
+class WhoisScreen(ModalScreen[str | None]):
+    """Display the completed server response for a WHOIS or WHOWAS request."""
 
-    def __init__(self, info: WhoisInfo) -> None:
+    BINDINGS = [Binding("escape", "close_dialog", "Close")]
+
+    def __init__(
+        self,
+        info: WhoisInfo,
+        *,
+        channel: str | None = None,
+        can_moderate: bool = False,
+        is_ignored: bool = False,
+    ) -> None:
         super().__init__()
         self.info = info
+        self.channel = channel
+        self.can_moderate = can_moderate
+        self.is_ignored = is_ignored
 
     @staticmethod
     def _format_idle(seconds: int) -> str:
@@ -61,9 +74,31 @@ class WhoisScreen(ModalScreen[None]):
             with Horizontal(id="whois-actions"):
                 if not self.info.error:
                     yield Button("Private message", id="message")
+                yield Button(
+                    "Unignore" if self.is_ignored else "Ignore",
+                    id="toggle-ignore",
+                )
                 yield Button("Close", id="close", variant="primary")
+            if self.can_moderate and self.channel and not self.info.error:
+                with Horizontal(id="whois-mod-actions"):
+                    yield Button("Op", id="mod-op")
+                    yield Button("Voice", id="mod-voice")
+                    yield Button("Kick", id="mod-kick", variant="warning")
+                    yield Button("Ban", id="mod-ban", variant="error")
+
+    def action_close_dialog(self) -> None:
+        self.dismiss(None)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "message":
+        action_map = {
+            "message": "message",
+            "toggle-ignore": "toggle_ignore",
+            "mod-op": "op",
+            "mod-voice": "voice",
+            "mod-kick": "kick",
+            "mod-ban": "ban",
+        }
+        selected = action_map.get(event.button.id)
+        if selected == "message":
             self.app.open_private_message(self.info.nickname)
-        self.dismiss(None)
+        self.dismiss(selected)

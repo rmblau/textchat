@@ -63,6 +63,7 @@ class ServerInfo(Base):
     znc_username = Column(String, nullable=True)
     znc_network = Column(String, nullable=True)
     use_tls = Column(Boolean, default=False)
+    verify_tls = Column(Boolean, default=True, nullable=False)
     is_active = Column(Boolean, default=False, nullable=False)
 
     def __init__(
@@ -77,6 +78,7 @@ class ServerInfo(Base):
         znc_network=None,
         use_tls=False,
         is_active=False,
+        verify_tls=True,
     ):
         self.profile_name = profile_name
         self.server_address = f"profile-{uuid4().hex}"
@@ -88,6 +90,7 @@ class ServerInfo(Base):
         self.znc_username = znc_username
         self.znc_network = znc_network
         self.use_tls = use_tls
+        self.verify_tls = bool(verify_tls)
         self.is_active = is_active
 
 
